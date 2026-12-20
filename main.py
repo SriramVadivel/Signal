@@ -29,7 +29,7 @@ import yfinance as yf
 # Config (env overridable)
 # ----------------------------------------------------------------------------
 BASE_DIR = Path(__file__).parent
-TICKERS_FILE = BASE_DIR / "Tickers.txt"
+TICKERS_FILE = BASE_DIR / "tickers.txt"
 OUTPUT_HTML = Path(os.getenv("OUTPUT_HTML", BASE_DIR / "index.html"))
 STATE_FILE = BASE_DIR / "alert_state.json"
 
