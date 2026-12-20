@@ -1,0 +1,52 @@
+name: Daily Stock Scan
+
+on:
+  schedule:
+    # US market (9:30-16:00 ET): :35 past each hour, 14:00-21:00 UTC, Mon-Fri (covers EDT and EST).
+    - cron: "35 14-21 * * 1-5"
+    # NSE India (9:15-15:30 IST = 03:45-10:00 UTC): comment the US line above and use this instead.
+    # - cron: "20 4-10 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: write      # needed to push the updated HTML
+
+concurrency:
+  group: stock-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Run scanner
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # Optional: set repository variable INTERVAL (Settings > Secrets and variables > Actions > Variables)
+          # e.g. 1d (default), 1h, 30m, 15m. Must match the timeframe you use on TradingView.
+          INTERVAL: ${{ vars.INTERVAL || '1d' }}
+        run: python main.py
+
+      - name: Commit and push results
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.html alert_state.json
+          if git diff --staged --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Update screener results [skip ci]"
+            git pull --rebase origin "${GITHUB_REF_NAME}"
+            git push
+          fi
