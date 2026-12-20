@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stock Screener</title>
+<style>
+ body{font-family:system-ui,Segoe UI,Arial,sans-serif;margin:24px;background:#fafafa;color:#222}
+ h1{margin-bottom:4px} .muted{color:#777;font-size:.85em}
+ .wrap{overflow-x:auto}
+ table{border-collapse:collapse;width:100%;background:#fff;box-shadow:0 1px 3px #0002;font-size:.9em}
+ th,td{padding:7px 9px;text-align:center;border-bottom:1px solid #eee;white-space:nowrap}
+ th{background:#1f2937;color:#fff;cursor:pointer;position:sticky;top:0}
+ td:first-child,th:first-child{text-align:left}
+ .buy{color:#0a7d33} .sell{color:#c62828} .none{color:#888}
+ td.buy,td.sell{font-weight:600}
+ .badge{padding:1px 6px;border-radius:8px;font-size:.75em;color:#fff;margin-left:4px}
+ .badge.buy{background:#0a7d33} .badge.sell{background:#c62828}
+ tr:hover{background:#f1f5f9}
+</style></head><body>
+<h1>Stock Screener</h1>
+<p class="muted">Updated 2026-12-20 18:43 UTC &middot; interval 1d &middot; 0 tickers
+ &middot; BUY needs score &ge; 3, SELL needs score &ge; 2 &middot; hover a state for the reason &middot; click a header to sort</p>
+<div class="wrap"><table id="t"><thead><tr>
+<th>Ticker</th><th>Close</th><th>Chg</th><th>Signal</th><th>Buy</th><th>Sell</th><th>Bars since</th>
+<th>Momentum</th><th>ROC</th><th>MACD</th><th>TSI</th><th>RSI</th><th>Supertrend</th><th>EMA50/200</th><th>ADX</th><th>Bar</th></tr></thead>
+<tbody></tbody></table></div>
+<p class='muted'>No data for: KALYANKJIL, TATACHEM</p>
+<p class="muted">Data via Yahoo Finance. For information only, not financial advice.</p>
+<script>
+document.querySelectorAll('#t th').forEach((th,i)=>th.addEventListener('click',()=>{
+ const tb=document.querySelector('#t tbody'),rows=[...tb.rows],dir=th.dataset.d=th.dataset.d==='a'?'d':'a';
+ const v=r=>{const s=r.cells[i].innerText.trim();const n=parseFloat(s.replace('%',''));return isNaN(n)?s:n};
+ rows.sort((a,b)=>{const x=v(a),y=v(b);return (x>y?1:x<y?-1:0)*(dir==='a'?1:-1)});
+ rows.forEach(r=>tb.appendChild(r));
+}));
+</script></body></html>
