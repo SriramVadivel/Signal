@@ -43,9 +43,7 @@ jobs:
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add index.html
-          if [ -f alert_state.json ] then
-            git add alert_state.json 
-          fi
+          test -f alert_state.json && git add alert_state.json
           if git diff --staged --quiet; then
             echo "No changes to commit"
           else
