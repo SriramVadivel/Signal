@@ -32,7 +32,9 @@ BASE_DIR = Path(__file__).parent
 TICKERS_FILE = BASE_DIR / "tickers.txt"
 OUTPUT_HTML = Path(os.getenv("OUTPUT_HTML", BASE_DIR / "index.html"))
 STATE_FILE = BASE_DIR / "alert_state.json"
-
+UNIVERSE_FILE = BASE_DIR / "universe.csv"
+TOP_PER_BUCKET = int(os.getenv("TOP_PER_BUCKET", "0") or 0)       # 0 = all rows
+ONLY_PASSING_GATE = os.getenv("ONLY_PASSING_GATE", "0") == "1"    # ROE>10% & D/E<1.5
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
@@ -60,12 +62,19 @@ log = logging.getLogger("scanner")
 # ----------------------------------------------------------------------------
 # Tickers
 # ----------------------------------------------------------------------------
-def read_tickers(path: Path = TICKERS_FILE) -> list[str]:
-    """Symbols separated by newline/comma/space; '#' starts a comment."""
-    tickers: list[str] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.split("#", 1)[0]
-        tickers += [t.strip().upper() for t in re.split(r"[,\s;]+", line) if t.strip()]
+def read_tickers() -> list[str]:
+    """Prefer universe.csv (from build_universe.py); fall back to Tickers.txt."""
+    if not UNIVERSE_FILE.exists():
+        log.info("universe.csv not found - using Tickers.txt")
+        return read_tickers_txt()
+
+    df = pd.read_csv(UNIVERSE_FILE)
+    if ONLY_PASSING_GATE and "passes_gate" in df:
+        df = df[df["passes_gate"].astype(str).str.lower() == "true"]
+    df = df.sort_values("score", ascending=False, na_position="last")
+    if TOP_PER_BUCKET:
+        df = df.groupby("bucket", sort=False).head(TOP_PER_BUCKET)   # top N of LARGE / MID / SMALL
+    tickers = df["ticker"].dropna().astype(str).str.strip().str.upper()
     return list(dict.fromkeys(tickers))
 
 
