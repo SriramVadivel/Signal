@@ -1,0 +1,39 @@
+name: Refresh Stock Universe
+
+on:
+  schedule:
+    - cron: "0 3 1 * *"      # 1st of every month, 03:00 UTC
+  workflow_dispatch:
+    inputs:
+      top_per_bucket:
+        description: "Keep only top N per cap bucket (0 = all 500)"
+        default: "0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Build universe
+        env:
+          TOP_PER_BUCKET: ${{ github.event.inputs.top_per_bucket || '0' }}
+        run: python build_universe.py
+      - name: Commit
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Tickers.txt universe.csv
+          if git diff --staged --quiet; then echo "No changes"; else
+            git commit -m "Refresh universe [skip ci]"
+            git pull --rebase origin "${GITHUB_REF_NAME}"
+            git push
+          fi
