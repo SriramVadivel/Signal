@@ -18,7 +18,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -33,9 +33,10 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          # Optional: set repository variable INTERVAL (Settings > Secrets and variables > Actions > Variables)
-          # e.g. 1d (default), 1h, 30m, 15m. Must match the timeframe you use on TradingView.
+          # Optional: set repository variable ALERT_TIMEFRAME (or INTERVAL) for Telegram alerts
+          # e.g. 1D (default), 30m, 1h, 2h, 4h, 1W, 1M. Dashboard always computes all 7 timeframes.
           INTERVAL: ${{ vars.INTERVAL || '1d' }}
+          BATCH_SIZE: ${{ vars.BATCH_SIZE || '50' }}
         run: python main.py
 
       - name: Commit and push results
