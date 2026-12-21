@@ -47,6 +47,10 @@ TICKERS_FILE = BASE_DIR / "tickers.txt"
 UNIVERSE_FILE = BASE_DIR / "universe.csv"
 OUTPUT_HTML = Path(os.getenv("OUTPUT_HTML", BASE_DIR / "index.html"))
 STATE_FILE = BASE_DIR / "alert_state.json"
+BT_TRADES_DIR = Path(os.getenv("BT_TRADES_DIR", BASE_DIR / "bt_trades"))
+# 0 (default): write compact per-stock JSON files to bt_trades/<TICKER>.json (fast GitHub Pages lazy-load)
+# 1: embed all trade logs directly inside index.html (large single file for local file:// use)
+EMBED_BT_TRADES = os.getenv("EMBED_BT_TRADES", "0") == "1"
 
 TOP_PER_BUCKET = int(os.getenv("TOP_PER_BUCKET", "0") or 0)        # 0 = all rows
 ONLY_PASSING_GATE = os.getenv("ONLY_PASSING_GATE", "0") == "1"     # ROE>10% & D/E<1.5
@@ -732,18 +736,39 @@ def compact_tf_summary(sig: pd.DataFrame, tf_id: str) -> dict[str, Any]:
     }
 
 
-def backtest_signals(sig: pd.DataFrame, tf_id: str, months: int = BACKTEST_MONTHS) -> list[Any]:
+def _row_ind_indices(row: Any) -> list[int]:
+    """Return compact 8-element list of IND_STATES indices for a signal DataFrame row."""
+    return [
+        IND_STATE_IDX.get(str(row["Momentum_state"]), 0),
+        IND_STATE_IDX.get(str(row["ROC_state"]), 0),
+        IND_STATE_IDX.get(str(row["MACD_state"]), 0),
+        IND_STATE_IDX.get(str(row["TSI_state"]), 0),
+        IND_STATE_IDX.get(str(row["RSI_state"]), 0),
+        IND_STATE_IDX.get(str(row["Supertrend_state"]), 0),
+        IND_STATE_IDX.get(str(row["EMA_state"]), 0),
+        IND_STATE_IDX.get(str(row["ADX_state"]), 0),
+    ]
+
+
+def backtest_signals(
+    sig: pd.DataFrame, tf_id: str, months: int = BACKTEST_MONTHS
+) -> tuple[list[Any], list[list[Any]]]:
     """
     Simulate fixed-allocation long-only virtual portfolio over the last `months` months:
       - Enters on NEW BUY transition at bar close (when flat).
       - Exits on NEW SELL transition at bar close (when long).
       - Any still-open trade at the end of the window is marked-to-market at the last close.
 
-    Returns scale-invariant compact tuple (client scales ₹ P&L linearly with capital input):
-      [trades, wins, gross_profit_pct, gross_loss_pct, max_dd_pct, net_pct, open_flag, avg_bars]
+    Returns:
+      (summary, trades)
+      - summary: [trades, wins, gross_profit_pct, gross_loss_pct, max_dd_pct, net_pct, open_flag, avg_bars]
+      - trades: list of compact trade records:
+          [in_ts, out_ts, in_p, out_p, in_bs, in_ss, out_bs, out_ss, bars, open_flag,
+           in_inds, out_inds, in_rsi, out_rsi, in_adx, out_adx]
     """
+    empty_summary = [0, 0, 0.0, 0.0, 0.0, 0.0, 0, 0.0]
     if sig.empty:
-        return [0, 0, 0.0, 0.0, 0.0, 0.0, 0, 0.0]
+        return empty_summary, []
 
     # For 30m Yahoo Finance returns at most 60d; use all available bars
     if tf_id == "30m":
@@ -753,16 +778,32 @@ def backtest_signals(sig: pd.DataFrame, tf_id: str, months: int = BACKTEST_MONTH
         window = sig[sig.index >= cutoff]
 
     if len(window) < 2:
-        return [0, 0, 0.0, 0.0, 0.0, 0.0, 0, 0.0]
+        return empty_summary, []
 
     closes = window["Close"].to_numpy(dtype=float)
     new_sigs = window["new_signal"].to_numpy()
+    buy_scores = window["buy_score"].to_numpy(dtype=float)
+    sell_scores = window["sell_score"].to_numpy(dtype=float)
+    rsis = window["RSI"].to_numpy(dtype=float)
+    adxs = window["ADX"].to_numpy(dtype=float)
+    idxs = window.index
 
     in_pos = False
     entry_price = 0.0
     entry_bar = 0
+    entry_ts = ""
+    entry_bs = 0
+    entry_ss = 0
+    entry_inds: list[int] = []
+    entry_rsi: float | None = None
+    entry_adx: float | None = None
+
     rets: list[float] = []
     bars_held: list[int] = []
+    trades: list[list[Any]] = []
+
+    def _round_opt(v: float, d: int = 1) -> float | None:
+        return None if (v is None or math.isnan(v) or math.isinf(v)) else round(float(v), d)
 
     for i in range(len(window)):
         ns = new_sigs[i]
@@ -770,23 +811,75 @@ def backtest_signals(sig: pd.DataFrame, tf_id: str, months: int = BACKTEST_MONTH
         if math.isnan(price) or price <= 0:
             continue
         if not in_pos and ns == "BUY":
+            row = window.iloc[i]
             in_pos = True
             entry_price = price
             entry_bar = i
+            entry_ts = _fmt_ts(idxs[i], tf_id)
+            entry_bs = int(round(buy_scores[i])) if not math.isnan(buy_scores[i]) else 0
+            entry_ss = int(round(sell_scores[i])) if not math.isnan(sell_scores[i]) else 0
+            entry_inds = _row_ind_indices(row)
+            entry_rsi = _round_opt(rsis[i], 1)
+            entry_adx = _round_opt(adxs[i], 1)
         elif in_pos and ns == "SELL":
+            row = window.iloc[i]
+            held = i - entry_bar
+            out_bs = int(round(buy_scores[i])) if not math.isnan(buy_scores[i]) else 0
+            out_ss = int(round(sell_scores[i])) if not math.isnan(sell_scores[i]) else 0
             rets.append((price - entry_price) / entry_price)
-            bars_held.append(i - entry_bar)
+            bars_held.append(held)
+            trades.append([
+                entry_ts,
+                _fmt_ts(idxs[i], tf_id),
+                round(entry_price, 2),
+                round(price, 2),
+                entry_bs,
+                entry_ss,
+                out_bs,
+                out_ss,
+                held,
+                0,
+                entry_inds,
+                _row_ind_indices(row),
+                entry_rsi,
+                _round_opt(rsis[i], 1),
+                entry_adx,
+                _round_opt(adxs[i], 1),
+            ])
             in_pos = False
 
     open_flag = 0
     if in_pos and not math.isnan(closes[-1]) and entry_price > 0:
-        rets.append((closes[-1] - entry_price) / entry_price)
-        bars_held.append((len(window) - 1) - entry_bar)
+        last_i = len(window) - 1
+        last_row = window.iloc[last_i]
+        held = last_i - entry_bar
+        out_bs = int(round(buy_scores[last_i])) if not math.isnan(buy_scores[last_i]) else 0
+        out_ss = int(round(sell_scores[last_i])) if not math.isnan(sell_scores[last_i]) else 0
+        rets.append((closes[last_i] - entry_price) / entry_price)
+        bars_held.append(held)
         open_flag = 1
+        trades.append([
+            entry_ts,
+            _fmt_ts(idxs[last_i], tf_id),
+            round(entry_price, 2),
+            round(float(closes[last_i]), 2),
+            entry_bs,
+            entry_ss,
+            out_bs,
+            out_ss,
+            held,
+            1,
+            entry_inds,
+            _row_ind_indices(last_row),
+            entry_rsi,
+            _round_opt(rsis[last_i], 1),
+            entry_adx,
+            _round_opt(adxs[last_i], 1),
+        ])
 
     n = len(rets)
     if n == 0:
-        return [0, 0, 0.0, 0.0, 0.0, 0.0, 0, 0.0]
+        return empty_summary, []
 
     wins = sum(1 for r in rets if r > 0)
     gp = sum(r for r in rets if r > 0) * 100.0
@@ -817,7 +910,30 @@ def backtest_signals(sig: pd.DataFrame, tf_id: str, months: int = BACKTEST_MONTH
         round(net, 2),
         open_flag,
         round(avg_bars, 1),
-    ]
+    ], trades
+
+
+def write_bt_trade_files(bt_trades_all: dict[str, dict[str, list[list[Any]]]]) -> tuple[int, float]:
+    """Write one compact JSON file per ticker under BT_TRADES_DIR for lazy-loading."""
+    BT_TRADES_DIR.mkdir(parents=True, exist_ok=True)
+    expected = set()
+    total_bytes = 0
+    for ticker, tf_map in sorted(bt_trades_all.items()):
+        fname = f"{ticker}.json"
+        expected.add(fname)
+        out_path = BT_TRADES_DIR / fname
+        raw = json.dumps(tf_map, separators=(",", ":"), ensure_ascii=False, sort_keys=True)
+        out_path.write_text(raw, encoding="utf-8")
+        total_bytes += len(raw.encode("utf-8"))
+
+    # Remove stale files for tickers no longer in the scan
+    for old_file in BT_TRADES_DIR.glob("*.json"):
+        if old_file.name not in expected:
+            try:
+                old_file.unlink()
+            except OSError:
+                pass
+    return len(expected), total_bytes / (1024 * 1024)
 
 
 def summarize_for_telegram(ticker: str, sig: pd.DataFrame) -> dict[str, Any]:
@@ -1303,8 +1419,53 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     border-radius: 12px; width: 100%; max-width: 560px; padding: 18px;
     box-shadow: 0 20px 60px rgba(0,0,0,.6);
   }
+  .modal.modal-wide {
+    max-width: 1520px; max-height: 92vh;
+    display: flex; flex-direction: column;
+  }
+  .modal-wide-body { overflow: auto; flex: 1; margin-top: 8px; }
   .modal h3 { margin: 0 0 12px; font-size: 15px; }
   .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+
+  /* Backtest per-trade drilldown */
+  .bt-sub-row { cursor: pointer; transition: background .12s; }
+  .bt-sub-row:hover { background: rgba(56, 189, 248, 0.08); }
+  .bt-sub-row.active-tf { background: rgba(56, 189, 248, 0.14); outline: 1px solid rgba(56, 189, 248, 0.4); }
+  .bt-trades-box {
+    margin-top: 12px;
+    background: #0d1526;
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    border-radius: 9px;
+    padding: 12px;
+  }
+  .bt-trades-head {
+    display: flex; align-items: center; justify-content: space-between;
+    flex-wrap: wrap; gap: 8px; margin-bottom: 10px;
+  }
+  .bt-trades-title { font-size: 12.5px; font-weight: 700; color: var(--accent); }
+  .bt-mini-kpis {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
+    gap: 6px; margin-bottom: 10px;
+  }
+  .bt-mini-kpi {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 9px;
+  }
+  .bt-mini-kpi .l { font-size: 9.5px; color: var(--text-muted); text-transform: uppercase; letter-spacing: .4px; }
+  .bt-mini-kpi .v { font-size: 13px; font-weight: 700; font-family: var(--font-mono); margin-top: 1px; }
+  .pill-btn {
+    background: var(--bg); color: var(--text-dim);
+    border: 1px solid var(--border); border-radius: 99px;
+    padding: 3px 10px; font-size: 11px; font-weight: 600; cursor: pointer;
+  }
+  .pill-btn:hover { color: var(--text); border-color: var(--border-bright); }
+  .pill-btn.active { background: var(--accent-bg); color: var(--accent); border-color: rgba(56,189,248,.5); }
+  .bt-tr-row { cursor: pointer; }
+  .bt-tr-row:hover { background: rgba(56,189,248,.06); }
+  .bt-ind-cmp {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 10px;
+  }
 
   footer {
     max-width: 1680px; margin: 0 auto; padding: 0 18px 24px;
@@ -1567,6 +1728,15 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     </form>
   </div>
 </div>
+<div class="modal-backdrop" id="bt-trades-modal">
+  <div class="modal modal-wide">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+      <h3 id="bt-modal-title" style="margin:0;">Backtest Trade Log</h3>
+      <button type="button" class="btn btn-sm" id="bt-modal-close">✕ Close</button>
+    </div>
+    <div class="modal-wide-body" id="bt-modal-body"></div>
+  </div>
+</div>
 <datalist id="ticker-datalist"></datalist>
 
 <footer>
@@ -1599,6 +1769,10 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
   for (const u of (D.universe || [])) UNI_MAP.set(u.t, u);
 
   // State
+  const BT_TRADE_CACHE = new Map();
+  const BT_TRADE_LOADING = new Set();
+  const BT_TRADE_ERR = new Map();
+
   const state = {
     page: "screener",
     trades: loadTrades(),
@@ -1606,6 +1780,9 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     prefs: loadPrefs(),
     expandedSc: new Set(),
     expandedBt: new Set(),
+    selectedBtTf: {},     // rowKey ("TICKER|ROW_TF") -> subTf ("30m".."1M")
+    btTradeUi: {},        // "TICKER|TF" -> { filter, sort, dir, size, page, expRows: Set }
+    btModal: null,        // { ticker, tf } | null
     sc: { page: 1, sort: "sig", dir: "a" },
     bt: { page: 1, tf: "BEST", sort: "net_desc" },
     uni: { page: 1, sort: "sc", dir: "d" },
@@ -2387,7 +2564,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
         <td class="left dim">${esc(r.sec || "—")}</td>
         <td>${r.cap ? `<span class="cap-pill cap-${esc(r.cap)}">${esc(r.cap)}</span>` : "—"}</td>
         <td><b>${esc(r.tf)}</b></td>
-        <td class="mono">${r.n}${r.openFlag ? ` <span class="status-pill status-OPEN" title="Includes 1 open position marked-to-market">M2M</span>` : ""}</td>
+        <td class="mono"><button class="btn btn-sm" data-open-bt-tf="${esc(r.ticker)}|${esc(r.tf)}|${esc(key)}" title="Click to inspect all ${r.n} trades for ${esc(r.ticker)} (${esc(r.tf)})" style="font-family:var(--font-mono);padding:2px 7px;">${r.n}</button>${r.openFlag ? ` <span class="status-pill status-OPEN" title="Includes 1 open position marked-to-market">M2M</span>` : ""}</td>
         <td class="mono">${r.wr.toFixed(1)}%<span class="bar-bg"><span class="bar-fill" style="width:${Math.min(100, r.wr)}%;background:${wrColor};"></span></span></td>
         <td class="mono ${r.pf != null && r.pf >= 1 ? "pos" : "neg"}">${pfStr}</td>
         <td class="mono neg">-${r.dd.toFixed(2)}%</td>
@@ -2398,11 +2575,13 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
       </tr>`;
       if (isExp) {
         const m = btObj[r.ticker] || {};
+        const selTf = state.selectedBtTf[key] || null;
         const subRows = TFS.map(tdef => {
           const a = m[tdef.id];
-          if (!a) return `<tr><td class="left"><b>${tdef.label}</b></td><td colspan="7" class="muted">No data</td></tr>`;
+          if (!a) return `<tr><td class="left"><b>${tdef.label}</b></td><td colspan="8" class="muted">No data</td></tr>`;
           const sr = btRowFromArr(r.ticker, tdef.id, a, r.bestTf, r.bestNet);
-          return `<tr>
+          const isActiveTf = selTf === tdef.id;
+          return `<tr class="bt-sub-row ${isActiveTf ? "active-tf" : ""}" data-select-bt-tf="${esc(key)}|${esc(tdef.id)}">
             <td class="left"><b>${tdef.label}</b> ${tdef.id === "30m" ? `<span class="muted">(60d)</span>` : ""}</td>
             <td class="mono">${sr.n}${sr.openFlag ? " (M2M)" : ""}</td>
             <td class="mono">${sr.wr.toFixed(1)}%</td>
@@ -2411,11 +2590,14 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
             <td class="right mono ${clsPnL(sr.netInr)}">${inr(sr.netInr, true)}</td>
             <td class="right mono ${clsPnL(sr.netPct)}">${pct(sr.netPct)}</td>
             <td class="mono dim">${sr.avgBars.toFixed(1)}</td>
+            <td>${sr.n > 0 ? `<button class="btn btn-sm ${isActiveTf ? "btn-primary" : ""}" data-select-bt-tf="${esc(key)}|${esc(tdef.id)}">${isActiveTf ? "Hide Trades ▴" : `View ${sr.n} trades ▸`}</button>` : `<span class="muted">0 trades</span>`}</td>
           </tr>`;
         }).join("");
+        const tradeLogHtml = selTf ? renderBtTradesPanel(r.ticker, selTf, false) : `<div class="muted" style="font-size:11.5px;margin-top:8px;">Click any timeframe row (or <b>View N trades</b>) above to inspect every individual trade — entry/exit timestamps, prices, BUY/SELL scores, indicator snapshot, amount used, units, P&amp;L, and running equity curve.</div>`;
         html += `<tr class="detail-row"><td colspan="12">
           <div style="font-size:11.5px;color:var(--accent);font-weight:700;margin-bottom:6px;">All 7 Timeframes — ${esc(r.ticker)} (Allocation: ${inr(state.alloc)}/signal)</div>
-          <div class="table-wrap"><table class="ind-grid-table"><thead><tr><th class="left">TF</th><th>Trades</th><th>Win Rate</th><th>Profit Factor</th><th>Max DD%</th><th class="right">Net P&amp;L (₹)</th><th class="right">Net P&amp;L (%)</th><th>Avg Bars</th></tr></thead><tbody>${subRows}</tbody></table></div>
+          <div class="table-wrap"><table class="ind-grid-table"><thead><tr><th class="left">TF</th><th>Trades</th><th>Win Rate</th><th>Profit Factor</th><th>Max DD%</th><th class="right">Net P&amp;L (₹)</th><th class="right">Net P&amp;L (%)</th><th>Avg Bars</th><th>Trade Log</th></tr></thead><tbody>${subRows}</tbody></table></div>
+          ${tradeLogHtml}
         </td></tr>`;
       }
       return html;
@@ -2423,6 +2605,295 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
 
     document.getElementById("bt-table").innerHTML = head + `<tbody>${body || `<tr><td colspan="12" class="muted" style="padding:24px;">No matching backtest rows.</td></tr>`}</tbody>`;
     document.getElementById("bt-pager").innerHTML = pagerHtml(rows.length, state.bt.page, size, "bt");
+    if (state.btModal) {
+      document.getElementById("bt-modal-body").innerHTML = renderBtTradesPanel(state.btModal.ticker, state.btModal.tf, true);
+    }
+  }
+
+  // ---------------- Backtest Per-Trade Drilldown Helpers ----------------
+  function getBtTradeUi(ticker, tf) {
+    const k = `${ticker}|${tf}`;
+    if (!state.btTradeUi[k]) {
+      state.btTradeUi[k] = { filter: "ALL", sort: "idx", dir: "a", size: 50, page: 1, expRows: new Set() };
+    }
+    return state.btTradeUi[k];
+  }
+
+  function getCachedBtTrades(ticker) {
+    if (D.backtest_trades && D.backtest_trades[ticker]) return D.backtest_trades[ticker];
+    if (BT_TRADE_CACHE.has(ticker)) return BT_TRADE_CACHE.get(ticker);
+    return null;
+  }
+
+  function ensureBtTradesLoaded(ticker) {
+    if (getCachedBtTrades(ticker) || BT_TRADE_LOADING.has(ticker)) return;
+    BT_TRADE_LOADING.add(ticker);
+    BT_TRADE_ERR.delete(ticker);
+    const dir = META.bt_trades_dir || "bt_trades";
+    const url = `${dir}/${encodeURIComponent(ticker)}.json`;
+    fetch(url)
+      .then(res => {
+        if (!res.ok) throw new Error(`HTTP ${res.status} (${url})`);
+        return res.json();
+      })
+      .then(data => {
+        BT_TRADE_CACHE.set(ticker, data || {});
+        BT_TRADE_LOADING.delete(ticker);
+        if (state.page === "backtest" || state.btModal) renderBacktest();
+      })
+      .catch(err => {
+        BT_TRADE_LOADING.delete(ticker);
+        BT_TRADE_ERR.set(ticker, err.message || String(err));
+        if (state.page === "backtest" || state.btModal) renderBacktest();
+      });
+  }
+
+  function fmtHoldDuration(inTs, outTs) {
+    if (!inTs || !outTs) return "";
+    const parse = s => new Date(String(s).replace(" ", "T") + (String(s).length <= 10 ? "T00:00:00+05:30" : "+05:30"));
+    const a = parse(inTs), b = parse(outTs);
+    if (isNaN(a) || isNaN(b)) return "";
+    const mins = Math.max(0, Math.round((b - a) / 60000));
+    if (mins < 60) return `${mins}m`;
+    const hrs = Math.floor(mins / 60), remM = mins % 60;
+    if (hrs < 24) return remM ? `${hrs}h ${remM}m` : `${hrs}h`;
+    const days = Math.floor(hrs / 24), remH = hrs % 24;
+    return remH && days < 7 ? `${days}d ${remH}h` : `${days}d`;
+  }
+
+  function enrichBtTrades(rawList, alloc) {
+    let eq = alloc, peak = alloc;
+    return rawList.map((t, i) => {
+      const [inTs, outTs, inP, outP, inBs, inSs, outBs, outSs, bars, openFlag, inInds, outInds, inRsi, outRsi, inAdx, outAdx] = t;
+      const amtUsed = alloc;
+      const units = inP > 0 ? alloc / inP : 0;
+      const wholeQty = inP > 0 ? Math.floor(alloc / inP) : 0;
+      const exitVal = inP > 0 ? alloc * (outP / inP) : alloc;
+      const pnl = exitVal - alloc;
+      const pnlPct = inP > 0 ? ((outP / inP) - 1) * 100 : 0;
+      eq += pnl;
+      if (eq > peak) peak = eq;
+      const ddPct = peak > 0 ? Math.min(100, ((peak - eq) / peak) * 100) : 0;
+      return {
+        idx: i + 1, inTs, outTs, inP, outP, inBs, inSs, outBs, outSs, bars,
+        openFlag: !!openFlag, inInds: inInds || [], outInds: outInds || [],
+        inRsi, outRsi, inAdx, outAdx,
+        amtUsed, units, wholeQty, exitVal, pnl, pnlPct, cumEq: eq, ddPct,
+        dur: fmtHoldDuration(inTs, outTs),
+      };
+    });
+  }
+
+  function indSummaryTitle(inds, rsi, adx) {
+    if (!inds || !inds.length) return "";
+    const parts = IND_NAMES.map((name, i) => {
+      const idx = inds[i];
+      let lbl = idx != null ? (IND_LABELS[idx] || "NONE") : "NONE";
+      if (i === 7 && adx != null) lbl += ` (${adx})`;
+      return `${name}: ${lbl}`;
+    });
+    if (rsi != null) parts.push(`RSI val: ${rsi}`);
+    return parts.join("\n");
+  }
+
+  function exportBtTradesCsv(ticker, tf) {
+    const data = getCachedBtTrades(ticker);
+    const raw = (data && data[tf]) || [];
+    if (!raw.length) { alert("No trades loaded to export."); return; }
+    const enriched = enrichBtTrades(raw, state.alloc);
+    const csvEsc = v => {
+      const s = String(v ?? "");
+      return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const indColsIn = IND_NAMES.map(n => `Entry_${n}`);
+    const indColsOut = IND_NAMES.map(n => `Exit_${n}`);
+    const headers = [
+      "Trade#", "Status", "Ticker", "Timeframe", "Time_In_IST", "Time_Out_IST",
+      "Entry_Signal", "Entry_BuyScore", "Entry_SellScore", "Price_In",
+      "Exit_Signal", "Exit_BuyScore", "Exit_SellScore", "Price_Out",
+      "Amount_Used_INR", "Units_Virtual", "Whole_Shares_At_Alloc", "Exit_Value_INR",
+      "PnL_INR", "PnL_Pct", "Bars_Held", "Duration", "Cum_Equity_INR", "Drawdown_Pct",
+      "Entry_RSI", "Exit_RSI", "Entry_ADX", "Exit_ADX", ...indColsIn, ...indColsOut,
+    ];
+    const lines = [headers.join(",")];
+    for (const r of enriched) {
+      const inLbls = IND_NAMES.map((_, i) => r.inInds[i] != null ? (IND_LABELS[r.inInds[i]] || "NONE") : "");
+      const outLbls = IND_NAMES.map((_, i) => r.outInds[i] != null ? (IND_LABELS[r.outInds[i]] || "NONE") : "");
+      lines.push([
+        r.idx, r.openFlag ? "OPEN_M2M" : "CLOSED", ticker, tf, r.inTs, r.outTs,
+        "BUY", r.inBs, r.inSs, r.inP.toFixed(2),
+        r.openFlag ? "M2M_OPEN" : "SELL", r.outBs, r.outSs, r.outP.toFixed(2),
+        r.amtUsed.toFixed(2), r.units.toFixed(4), r.wholeQty, r.exitVal.toFixed(2),
+        r.pnl.toFixed(2), r.pnlPct.toFixed(2), r.bars, r.dur, r.cumEq.toFixed(2), r.ddPct.toFixed(2),
+        r.inRsi ?? "", r.outRsi ?? "", r.inAdx ?? "", r.outAdx ?? "", ...inLbls, ...outLbls,
+      ].map(csvEsc).join(","));
+    }
+    const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `${ticker}_${tf}_backtest_trades.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 500);
+  }
+
+  function renderBtTradesPanel(ticker, tf, inModal) {
+    const key = `${ticker}|${tf}`;
+    const cached = getCachedBtTrades(ticker);
+    if (!cached) {
+      ensureBtTradesLoaded(ticker);
+      const err = BT_TRADE_ERR.get(ticker);
+      if (err) {
+        return `<div class="bt-trades-box">
+          <div class="bt-trades-title" style="color:var(--warn);">Could not load trade log for ${esc(ticker)} (${esc(tf)})</div>
+          <div class="muted" style="font-size:12px;margin-top:4px;">${esc(err)}<br>If you haven't re-run the updated <code>python main.py</code> / <code>daily_scan.yml</code> workflow yet, run it so <code>bt_trades/${esc(ticker)}.json</code> is generated. If viewing locally via <code>file://</code>, browsers block <code>fetch()</code> — use GitHub Pages or a local HTTP server (e.g. <code>python -m http.server</code>).</div>
+        </div>`;
+      }
+      return `<div class="bt-trades-box"><div class="muted">Loading individual trades for <b>${esc(ticker)} (${esc(tf)})</b>…</div></div>`;
+    }
+
+    const raw = cached[tf] || [];
+    const ui = getBtTradeUi(ticker, tf);
+    const enriched = enrichBtTrades(raw, state.alloc);
+    const tdef = TFS.find(x => x.id === tf) || {};
+
+    if (!enriched.length) {
+      return `<div class="bt-trades-box"><div class="muted">No backtest trades recorded for <b>${esc(ticker)} (${esc(tf)})</b> in this window.</div></div>`;
+    }
+
+    const wins = enriched.filter(x => x.pnl > 0);
+    const losses = enriched.filter(x => x.pnl <= 0);
+    const opens = enriched.filter(x => x.openFlag);
+    const bestTr = enriched.reduce((a, b) => b.pnl > a.pnl ? b : a, enriched[0]);
+    const worstTr = enriched.reduce((a, b) => b.pnl < a.pnl ? b : a, enriched[0]);
+    const totPnl = enriched.reduce((s, x) => s + x.pnl, 0);
+    const totCap = enriched.reduce((s, x) => s + x.amtUsed, 0);
+    const wr = (wins.length / enriched.length) * 100;
+
+    let filtered = enriched.filter(x => {
+      if (ui.filter === "WIN") return x.pnl > 0;
+      if (ui.filter === "LOSS") return x.pnl <= 0;
+      if (ui.filter === "OPEN") return x.openFlag;
+      return true;
+    });
+
+    const dir = ui.dir === "d" ? -1 : 1;
+    filtered.sort((a, b) => {
+      const k = ui.sort;
+      if (k === "inTs" || k === "outTs") return String(a[k]).localeCompare(String(b[k])) * dir;
+      return ((a[k] ?? 0) - (b[k] ?? 0)) * dir;
+    });
+
+    const size = ui.size || 50;
+    const pages = Math.max(1, Math.ceil(filtered.length / size));
+    ui.page = Math.min(Math.max(1, ui.page), pages);
+    const slice = filtered.slice((ui.page - 1) * size, ui.page * size);
+    const arrow = k => ui.sort === k ? (ui.dir === "a" ? " ▲" : " ▼") : "";
+    const ctxAttr = inModal ? "modal" : "inline";
+
+    const head = `<thead><tr>
+      <th class="sortable" data-bttr-sort="${esc(key)}|idx">#${arrow("idx")}</th>
+      <th>Status</th>
+      <th class="left sortable" data-bttr-sort="${esc(key)}|inTs">Time In (IST)${arrow("inTs")}</th>
+      <th class="left sortable" data-bttr-sort="${esc(key)}|outTs">Time Out (IST)${arrow("outTs")}</th>
+      <th>Call / Score</th>
+      <th class="right sortable" data-bttr-sort="${esc(key)}|inP">Price In${arrow("inP")}</th>
+      <th>Exit / Score</th>
+      <th class="right sortable" data-bttr-sort="${esc(key)}|outP">Price Out${arrow("outP")}</th>
+      <th class="right">Amt Used</th>
+      <th class="right" title="Virtual units = Allocation / Price In (exact P&L match). Hover a row for whole-share count.">Units</th>
+      <th class="right">Exit Value</th>
+      <th class="right sortable" data-bttr-sort="${esc(key)}|pnl">P&amp;L (₹)${arrow("pnl")}</th>
+      <th class="right sortable" data-bttr-sort="${esc(key)}|pnlPct">P&amp;L (%)${arrow("pnlPct")}</th>
+      <th class="sortable" data-bttr-sort="${esc(key)}|bars">Bars / Hold${arrow("bars")}</th>
+      <th class="right sortable" data-bttr-sort="${esc(key)}|cumEq">Cum. Eq (₹)${arrow("cumEq")}</th>
+      <th class="right sortable" data-bttr-sort="${esc(key)}|ddPct">DD%${arrow("ddPct")}</th>
+    </tr></thead>`;
+
+    const body = slice.map(tr => {
+      const isExp = ui.expRows.has(tr.idx);
+      const inTip = indSummaryTitle(tr.inInds, tr.inRsi, tr.inAdx);
+      const outTip = indSummaryTitle(tr.outInds, tr.outRsi, tr.outAdx);
+      const unitTip = tr.wholeQty >= 1
+        ? `Whole shares at ${inr(tr.amtUsed)}: ${tr.wholeQty} (cost ${inr(tr.wholeQty * tr.inP)})`
+        : `Price > ${inr(tr.amtUsed)} allocation (virtual fractional unit used for P&L)`;
+      let h = `<tr class="bt-tr-row" data-bttr-exp="${esc(key)}|${tr.idx}">
+        <td class="mono dim">${isExp ? "▾" : "▸"} ${tr.idx}</td>
+        <td><span class="status-pill status-${tr.openFlag ? "OPEN" : "CLOSED"}">${tr.openFlag ? "M2M" : "CLD"}</span></td>
+        <td class="left mono" style="font-size:11px;">${esc(tr.inTs)}</td>
+        <td class="left mono" style="font-size:11px;">${tr.openFlag ? `<span class="warn">${esc(tr.outTs)} (Open)</span>` : esc(tr.outTs)}</td>
+        <td title="${esc(inTip)}"><span class="sig-pill sig-B">BUY</span> <span class="mono muted" style="font-size:10.5px;">B:${tr.inBs}/S:${tr.inSs}</span></td>
+        <td class="right mono">${num(tr.inP)}</td>
+        <td title="${esc(outTip)}"><span class="sig-pill ${tr.openFlag ? "sig-N" : "sig-S"}">${tr.openFlag ? "M2M" : "SELL"}</span> <span class="mono muted" style="font-size:10.5px;">B:${tr.outBs}/S:${tr.outSs}</span></td>
+        <td class="right mono">${num(tr.outP)}</td>
+        <td class="right mono dim">${inr(tr.amtUsed)}</td>
+        <td class="right mono dim" title="${esc(unitTip)}">${tr.units >= 1 ? num(tr.units, 2) : tr.units.toFixed(4)}</td>
+        <td class="right mono">${inr(tr.exitVal)}</td>
+        <td class="right mono ${clsPnL(tr.pnl)}" style="font-weight:700;">${inr(tr.pnl, true)}</td>
+        <td class="right mono ${clsPnL(tr.pnlPct)}">${pct(tr.pnlPct)}</td>
+        <td class="mono dim">${tr.bars}b${tr.dur ? ` <span style="font-size:10px;">· ${esc(tr.dur)}</span>` : ""}</td>
+        <td class="right mono ${clsPnL(tr.cumEq - state.alloc)}">${inr(tr.cumEq)}</td>
+        <td class="right mono neg">-${tr.ddPct.toFixed(2)}%</td>
+      </tr>`;
+      if (isExp) {
+        const cmpRows = IND_NAMES.map((name, i) => {
+          const iIdx = tr.inInds[i];
+          const oIdx = tr.outInds[i];
+          let iLbl = iIdx != null ? (IND_LABELS[iIdx] || "NONE") : "—";
+          let oLbl = oIdx != null ? (IND_LABELS[oIdx] || "NONE") : "—";
+          if (i === 7 && tr.inAdx != null) iLbl += ` (${tr.inAdx})`;
+          if (i === 7 && tr.outAdx != null) oLbl += ` (${tr.outAdx})`;
+          const iRsn = iIdx != null ? (IND_REASONS[iIdx] || "") : "";
+          const oRsn = oIdx != null ? (IND_REASONS[oIdx] || "") : "";
+          return `<tr>
+            <td class="left"><b>${esc(name)}</b></td>
+            <td class="${indStateClass(iLbl)}" title="${esc(iRsn)}" style="font-weight:600;">${esc(iLbl)}</td>
+            <td class="${indStateClass(oLbl)}" title="${esc(oRsn)}" style="font-weight:600;">${esc(oLbl)}</td>
+          </tr>`;
+        }).join("");
+        h += `<tr class="detail-row"><td colspan="16" style="padding:10px 14px;background:#080e1a;">
+          <div style="font-size:11px;color:var(--accent);font-weight:700;margin-bottom:6px;">Trade #${tr.idx} Indicator Audit — Entry (${esc(tr.inTs)} · RSI ${tr.inRsi ?? "—"} · ADX ${tr.inAdx ?? "—"}) vs Exit (${esc(tr.outTs)} · RSI ${tr.outRsi ?? "—"} · ADX ${tr.outAdx ?? "—"})</div>
+          <div class="table-wrap" style="max-width:680px;"><table class="ind-grid-table"><thead><tr><th class="left">Indicator</th><th>At Entry (BUY B:${tr.inBs}/S:${tr.inSs})</th><th>At Exit (${tr.openFlag ? "M2M" : "SELL"} B:${tr.outBs}/S:${tr.outSs})</th></tr></thead><tbody>${cmpRows}</tbody></table></div>
+        </td></tr>`;
+      }
+      return h;
+    }).join("");
+
+    const winLabel = tdef.bt_window || (tf === "30m" ? "60d (Yahoo limit)" : "6mo");
+    return `<div class="bt-trades-box" data-bttr-ctx="${ctxAttr}">
+      <div class="bt-trades-head">
+        <div class="bt-trades-title">${esc(ticker)} · ${esc(tf)} — All ${enriched.length} Trades <span class="muted" style="font-weight:400;">(${esc(winLabel)} · click any trade row for 8-indicator audit)</span></div>
+        <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
+          <button class="pill-btn ${ui.filter === "ALL" ? "active" : ""}" data-bttr-filter="${esc(key)}|ALL">All (${enriched.length})</button>
+          <button class="pill-btn ${ui.filter === "WIN" ? "active" : ""}" data-bttr-filter="${esc(key)}|WIN">Winners (${wins.length})</button>
+          <button class="pill-btn ${ui.filter === "LOSS" ? "active" : ""}" data-bttr-filter="${esc(key)}|LOSS">Losers (${losses.length})</button>
+          ${opens.length ? `<button class="pill-btn ${ui.filter === "OPEN" ? "active" : ""}" data-bttr-filter="${esc(key)}|OPEN">Open (${opens.length})</button>` : ""}
+          <select class="inline-input" style="padding:3px 7px;font-size:11px;" data-bttr-size="${esc(key)}">
+            <option value="25" ${ui.size === 25 ? "selected" : ""}>25 / pg</option>
+            <option value="50" ${ui.size === 50 ? "selected" : ""}>50 / pg</option>
+            <option value="9999" ${ui.size >= 9999 ? "selected" : ""}>All ${enriched.length}</option>
+          </select>
+          ${!inModal ? `<button class="btn btn-sm" data-bttr-modal="${esc(key)}">⛶ Full Screen</button>` : ""}
+          <button class="btn btn-sm btn-primary" data-bttr-csv="${esc(key)}">⬇ Export CSV</button>
+        </div>
+      </div>
+      <div class="bt-mini-kpis">
+        <div class="bt-mini-kpi"><div class="l">Trades (W / L)</div><div class="v">${enriched.length} <span class="muted" style="font-size:11px;">(${wins.length}/${losses.length})</span></div></div>
+        <div class="bt-mini-kpi"><div class="l">Win Rate</div><div class="v ${wr >= 50 ? "pos" : "neg"}">${wr.toFixed(1)}%</div></div>
+        <div class="bt-mini-kpi"><div class="l">Best Trade</div><div class="v pos">${inr(bestTr.pnl, true)} <span style="font-size:10.5px;">(${pct(bestTr.pnlPct, 1)})</span></div></div>
+        <div class="bt-mini-kpi"><div class="l">Worst Trade</div><div class="v neg">${inr(worstTr.pnl, true)} <span style="font-size:10.5px;">(${pct(worstTr.pnlPct, 1)})</span></div></div>
+        <div class="bt-mini-kpi"><div class="l">Capital Rotated</div><div class="v dim">${inr(totCap)}</div></div>
+        <div class="bt-mini-kpi"><div class="l">Net P&amp;L</div><div class="v ${clsPnL(totPnl)}">${inr(totPnl, true)} <span style="font-size:10.5px;">(${pct((totPnl / state.alloc) * 100, 1)})</span></div></div>
+      </div>
+      <div class="table-wrap" style="max-height:${inModal ? "62vh" : "520px"};overflow:auto;"><table class="ind-grid-table">${head}<tbody>${body || `<tr><td colspan="16" class="muted" style="padding:16px;">No trades match filter.</td></tr>`}</tbody></table></div>
+      <div class="pager" style="margin-top:8px;">
+        <span>Showing <b class="mono">${filtered.length ? (ui.page - 1) * size + 1 : 0}–${Math.min(filtered.length, ui.page * size)}</b> of <b class="mono">${filtered.length}</b></span>
+        <div class="pager-btns">
+          <button class="btn btn-sm" data-bttr-pg="${esc(key)}|${ui.page - 1}" ${ui.page <= 1 ? "disabled" : ""}>‹ Prev</button>
+          <span class="mono" style="padding:0 6px;">${ui.page} / ${pages}</span>
+          <button class="btn btn-sm" data-bttr-pg="${esc(key)}|${ui.page + 1}" ${ui.page >= pages ? "disabled" : ""}>Next ›</button>
+        </div>
+      </div>
+    </div>`;
   }
 
   // ---------------- PAGE 3: UNIVERSE ----------------
@@ -2702,6 +3173,16 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
   document.getElementById("m-exited").addEventListener("change", syncModalExitFields);
   document.getElementById("m-cancel").addEventListener("click", closeTradeModal);
   document.getElementById("trade-modal").addEventListener("click", e => { if (e.target.id === "trade-modal") closeTradeModal(); });
+  document.getElementById("bt-modal-close").addEventListener("click", () => {
+    state.btModal = null;
+    document.getElementById("bt-trades-modal").classList.remove("open");
+  });
+  document.getElementById("bt-trades-modal").addEventListener("click", e => {
+    if (e.target.id === "bt-trades-modal") {
+      state.btModal = null;
+      document.getElementById("bt-trades-modal").classList.remove("open");
+    }
+  });
   document.getElementById("modal-form").addEventListener("submit", e => {
     e.preventDefault();
     const id = document.getElementById("m-id").value;
@@ -2842,7 +3323,90 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     const expBt = e.target.closest("[data-exp-bt]");
     if (expBt) {
       const k = expBt.dataset.expBt;
-      if (state.expandedBt.has(k)) state.expandedBt.delete(k); else state.expandedBt.add(k);
+      if (state.expandedBt.has(k)) {
+        state.expandedBt.delete(k);
+      } else {
+        state.expandedBt.add(k);
+        ensureBtTradesLoaded(k.split("|")[0]);
+      }
+      renderBacktest();
+      return;
+    }
+
+    const openBtTf = e.target.closest("[data-open-bt-tf]");
+    if (openBtTf) {
+      const parts = openBtTf.dataset.openBtTf.split("|");
+      const ticker = parts[0], tf = parts[1], rowKey = parts.slice(2).join("|");
+      state.expandedBt.add(rowKey);
+      state.selectedBtTf[rowKey] = tf;
+      ensureBtTradesLoaded(ticker);
+      renderBacktest();
+      return;
+    }
+
+    const selBtTf = e.target.closest("[data-select-bt-tf]");
+    if (selBtTf) {
+      const parts = selBtTf.dataset.selectBtTf.split("|");
+      const tfId = parts.pop();
+      const rowKey = parts.join("|");
+      const ticker = rowKey.split("|")[0];
+      state.selectedBtTf[rowKey] = (state.selectedBtTf[rowKey] === tfId) ? null : tfId;
+      if (state.selectedBtTf[rowKey]) ensureBtTradesLoaded(ticker);
+      renderBacktest();
+      return;
+    }
+
+    const bttrFilter = e.target.closest("[data-bttr-filter]");
+    if (bttrFilter) {
+      const [ticker, tf, f] = bttrFilter.dataset.bttrFilter.split("|");
+      const ui = getBtTradeUi(ticker, tf);
+      ui.filter = f; ui.page = 1;
+      renderBacktest();
+      return;
+    }
+
+    const bttrSort = e.target.closest("[data-bttr-sort]");
+    if (bttrSort) {
+      const [ticker, tf, col] = bttrSort.dataset.bttrSort.split("|");
+      const ui = getBtTradeUi(ticker, tf);
+      ui.dir = ui.sort === col ? (ui.dir === "a" ? "d" : "a") : (col === "idx" || col === "inTs" || col === "outTs" ? "a" : "d");
+      ui.sort = col;
+      renderBacktest();
+      return;
+    }
+
+    const bttrPg = e.target.closest("[data-bttr-pg]");
+    if (bttrPg && !bttrPg.disabled) {
+      const [ticker, tf, p] = bttrPg.dataset.bttrPg.split("|");
+      const ui = getBtTradeUi(ticker, tf);
+      ui.page = parseInt(p, 10) || 1;
+      renderBacktest();
+      return;
+    }
+
+    const bttrModal = e.target.closest("[data-bttr-modal]");
+    if (bttrModal) {
+      const [ticker, tf] = bttrModal.dataset.bttrModal.split("|");
+      state.btModal = { ticker, tf };
+      document.getElementById("bt-modal-title").textContent = `Full Backtest Trade Log — ${ticker} (${tf})`;
+      document.getElementById("bt-modal-body").innerHTML = renderBtTradesPanel(ticker, tf, true);
+      document.getElementById("bt-trades-modal").classList.add("open");
+      return;
+    }
+
+    const bttrCsv = e.target.closest("[data-bttr-csv]");
+    if (bttrCsv) {
+      const [ticker, tf] = bttrCsv.dataset.bttrCsv.split("|");
+      exportBtTradesCsv(ticker, tf);
+      return;
+    }
+
+    const bttrExp = e.target.closest("[data-bttr-exp]");
+    if (bttrExp) {
+      const [ticker, tf, idxStr] = bttrExp.dataset.bttrExp.split("|");
+      const idx = parseInt(idxStr, 10);
+      const ui = getBtTradeUi(ticker, tf);
+      if (ui.expRows.has(idx)) ui.expRows.delete(idx); else ui.expRows.add(idx);
       renderBacktest();
       return;
     }
@@ -2903,6 +3467,16 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
       return;
     }
 
+    const bttrSize = e.target.closest("[data-bttr-size]");
+    if (bttrSize) {
+      const [ticker, tf] = bttrSize.dataset.bttrSize.split("|");
+      const ui = getBtTradeUi(ticker, tf);
+      ui.size = parseInt(bttrSize.value, 10) || 50;
+      ui.page = 1;
+      renderBacktest();
+      return;
+    }
+
     const fld = e.target.closest("[data-tf-id]");
     if (fld) {
       const tr = state.trades.find(t => t.id === fld.dataset.tfId);
@@ -2950,15 +3524,17 @@ def build_payload(
     universe_lookup: dict[str, dict[str, Any]],
     tf_frames: dict[str, dict[str, pd.DataFrame]],
     failed: list[str],
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, dict[str, list[list[Any]]]]]:
     """Run signal engine & backtest across all tickers and timeframes."""
     screener_rows: list[dict[str, Any]] = []
     backtest_map: dict[str, dict[str, list[Any]]] = {}
+    bt_trades_all: dict[str, dict[str, list[list[Any]]]] = {}
     alert_results: list[dict[str, Any]] = []
 
     for t in tickers:
         tf_summary: dict[str, Any] = {}
         bt_per_tf: dict[str, list[Any]] = {}
+        bt_trades_per_tf: dict[str, list[list[Any]]] = {}
         latest_close: float | None = None
         latest_chg: float | None = None
 
@@ -2970,7 +3546,10 @@ def build_payload(
             try:
                 sig = compute_signals(df)
                 tf_summary[tf_id] = compact_tf_summary(sig, tf_id)
-                bt_per_tf[tf_id] = backtest_signals(sig, tf_id, months=BACKTEST_MONTHS)
+                bt_sum, bt_tr = backtest_signals(sig, tf_id, months=BACKTEST_MONTHS)
+                bt_per_tf[tf_id] = bt_sum
+                if bt_tr:
+                    bt_trades_per_tf[tf_id] = bt_tr
                 if tf_id == ALERT_TIMEFRAME:
                     alert_results.append(summarize_for_telegram(t, sig))
             except Exception as exc:
@@ -3005,6 +3584,8 @@ def build_payload(
         })
         if bt_per_tf:
             backtest_map[t] = bt_per_tf
+        if bt_trades_per_tf:
+            bt_trades_all[t] = bt_trades_per_tf
 
     now_utc = datetime.now(timezone.utc)
     now_ist = now_utc.astimezone(IST)
@@ -3033,12 +3614,16 @@ def build_payload(
             "ind_names": IND_NAMES,
             "ind_labels": IND_LABELS,
             "ind_reasons": IND_REASONS,
+            "bt_trades_dir": "" if EMBED_BT_TRADES else BT_TRADES_DIR.name,
+            "bt_trades_embedded": EMBED_BT_TRADES,
         },
         "screener": screener_rows,
         "backtest": backtest_map,
         "universe": universe_rows,
     }
-    return payload, alert_results
+    if EMBED_BT_TRADES:
+        payload["backtest_trades"] = bt_trades_all
+    return payload, alert_results, bt_trades_all
 
 
 def main() -> None:
@@ -3094,8 +3679,12 @@ def main() -> None:
     any_data = set().union(*[set(v.keys()) for v in tf_frames.values()])
     failed = [t for t in tickers if t not in any_data]
 
-    payload, alert_results = build_payload(tickers, universe_rows, universe_lookup, tf_frames, failed)
+    payload, alert_results, bt_trades_all = build_payload(tickers, universe_rows, universe_lookup, tf_frames, failed)
     notify(alert_results)
+
+    if not EMBED_BT_TRADES:
+        n_files, mb = write_bt_trade_files(bt_trades_all)
+        log.info("Wrote %d per-ticker backtest trade files to %s (%.2f MB total)", n_files, BT_TRADES_DIR, mb)
 
     OUTPUT_HTML.write_text(build_html(payload), encoding="utf-8")
     elapsed = time.time() - t0
