@@ -949,7 +949,7 @@ def write_bt_trade_files(bt_trades_all: dict[str, dict[str, list[list[Any]]]]) -
 
 
 def write_bt_summary(backtest_map: dict[str, dict[str, list[Any]]]) -> float:
-    """Write compact backtest summary (all tickers x timeframes) used by dashboard Page 2."""
+    """Write compact backtest summary (all tickers x timeframes) used by the dashboard."""
     now_ist = datetime.now(timezone.utc).astimezone(IST)
     doc = {
         "updated_ist": now_ist.strftime("%Y-%m-%d %H:%M"),
@@ -1311,6 +1311,9 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     border-bottom: 2px solid var(--border-bright);
   }
   .grp-l { border-left: 1px solid var(--border-bright); }
+  .best-tf { display: inline-block; font-size: 10px; font-weight: 800; letter-spacing: .4px; color: var(--accent);
+    background: var(--accent-bg); border: 1px solid rgba(56,189,248,.3); border-radius: 5px; padding: 1px 5px; margin-right: 5px; vertical-align: middle; }
+  .best-sub { font-size: 9.5px; margin-top: 3px; white-space: nowrap; }
   .sticky-col {
     position: sticky; left: 0; z-index: 2;
     background: var(--surface);
@@ -2129,6 +2132,10 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
       else if (sKey === "bs") { x = ta.bs ?? -1; y = tb.bs ?? -1; }
       else if (sKey === "ss") { x = ta.ss ?? -1; y = tb.ss ?? -1; }
       else if (sKey === "bc") { x = ta.bc ?? 9999; y = tb.bc ?? 9999; }
+      else if (sKey === "best") {
+        const ba = bestTfInfo(a), bb = bestTfInfo(b);
+        x = ba ? ba.net : -1e9; y = bb ? bb.net : -1e9;
+      }
       else if (sKey === "pnl") {
         const pa = portfolioStats(tradesForTicker(a.t)).overall;
         const pb = portfolioStats(tradesForTicker(b.t)).overall;
@@ -2163,6 +2170,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
         <th>Trade</th>
         <th class="right sortable" data-sc-sort="c">Close${sortArrow("c")}</th>
         <th class="right sortable" data-sc-sort="p">Chg%${sortArrow("p")}</th>
+        <th class="grp-l sortable" data-sc-sort="best" title="Timeframe with the best 6M backtest net return + its current signal">Best TF${sortArrow("best")}</th>
         <th class="sortable" data-sc-sort="sig">${esc(fTf)} Signal${sortArrow("sig")}</th>
         <th class="sortable" data-sc-sort="bs">Buy${sortArrow("bs")}</th>
         <th class="sortable" data-sc-sort="ss">Sell${sortArrow("ss")}</th>
@@ -2172,11 +2180,12 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
         <th class="right sortable" data-sc-sort="pnl">Trade P&amp;L${sortArrow("pnl")}</th>
       </tr></thead>`;
       const bodyRows = slice.map(r => buildIndicatorRow(r, fTf)).join("");
-      tbl.innerHTML = head + `<tbody>${bodyRows || `<tr><td colspan="18" class="muted" style="padding:24px;">No matching stocks.</td></tr>`}</tbody>`;
+      tbl.innerHTML = head + `<tbody>${bodyRows || `<tr><td colspan="19" class="muted" style="padding:24px;">No matching stocks.</td></tr>`}</tbody>`;
     } else {
       // Multi-TF Matrix WITH explicit historical sub-columns for 2h (Now,-2h,-4h,-6h) and 4h (Now,-4h,-8h)
       const gHead = `<tr class="group-head">
         <th colspan="4" class="sticky-col left">Stock &amp; Active Trade</th>
+        <th class="grp-l" title="Timeframe with the best 6M backtest net return, with its current signal">Best TF</th>
         <th class="grp-l">30m</th>
         <th class="grp-l">1h</th>
         <th colspan="4" class="grp-l">2h History</th>
@@ -2192,6 +2201,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
         <th>Active</th>
         <th class="right sortable" data-sc-sort="c">Close${sortArrow("c")}</th>
         <th class="right sortable" data-sc-sort="p">Chg%${sortArrow("p")}</th>
+        <th class="grp-l sub-h sortable" data-sc-sort="best" title="Best 6M backtest timeframe + its current signal (sort by backtest net %)">TF / Now${sortArrow("best")}</th>
         <th class="grp-l sub-h" title="Current & -30m, -1h, -1.5h (Yahoo 60d max)">Now / Past</th>
         <th class="grp-l sub-h" title="Current & -1h, -2h, -3h">Now / Past</th>
         <th class="grp-l sub-h">Now</th><th class="sub-h">-2h</th><th class="sub-h">-4h</th><th class="sub-h">-6h</th>
@@ -2204,10 +2214,46 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
         <th class="grp-l right sortable" data-sc-sort="pnl">Net P&amp;L${sortArrow("pnl")}</th>
       </tr>`;
       const bodyRows = slice.map(r => buildMatrixRow(r, fTf)).join("");
-      tbl.innerHTML = `<thead>${gHead}${sHead}</thead><tbody>${bodyRows || `<tr><td colspan="19" class="muted" style="padding:24px;">No matching stocks.</td></tr>`}</tbody>`;
+      tbl.innerHTML = `<thead>${gHead}${sHead}</thead><tbody>${bodyRows || `<tr><td colspan="20" class="muted" style="padding:24px;">No matching stocks.</td></tr>`}</tbody>`;
     }
 
     document.getElementById("sc-pager").innerHTML = pagerHtml(rows.length, state.sc.page, size, "sc");
+  }
+
+  // ---- Best timeframe: TF with the highest 6M backtest net % (same rule as the Backtest page "Best TF"),
+  //      shown together with that timeframe's CURRENT signal.
+  function bestTfInfo(r) {
+    const m = (D.backtest || {})[r.t];
+    if (!m) return null;
+    const { bestTf, bestNet } = bestTfForTicker(m);
+    if (!bestTf) return null;
+    const a = m[bestTf];
+    return {
+      id: bestTf, net: bestNet, n: a[0], w: a[1], dd: a[4],
+      wr: a[0] > 0 ? (a[1] / a[0]) * 100 : 0,
+      tf: (r.tf && r.tf[bestTf]) || null,
+    };
+  }
+
+  function bestTfCell(r) {
+    const b = bestTfInfo(r);
+    if (!b) {
+      const tip = Object.keys(D.backtest || {}).length
+        ? "No backtest trades for this stock yet"
+        : "Backtest results not loaded yet - run the Backtest Scan workflow";
+      return `<td class="grp-l muted" title="${esc(tip)}">—</td>`;
+    }
+    const lbl = (TFS.find(t => t.id === b.id) || {}).label || b.id;
+    const t = b.tf;
+    const sig = t
+      ? `<span class="sig-pill ${sigClass(t.s)}">${esc(t.s)}</span>${t.ns ? `<span class="sig-new ${t.ns === "S" ? "sell" : ""}">N</span>` : ""}`
+      : `<span class="muted">—</span>`;
+    const tip = `Best timeframe (6M backtest): ${lbl} | Net ${pct(b.net, 1)} | ${b.n} trades | Win ${b.wr.toFixed(0)}% | Max DD ${b.dd}%`
+      + (t ? ` | Now: ${sigText(t.s)} (B:${t.bs} S:${t.ss}) @ ${t.ts || ""}` : "");
+    return `<td class="grp-l" title="${esc(tip)}">
+      <div><span class="best-tf">${esc(lbl)}</span>${sig}</div>
+      <div class="best-sub ${clsPnL(b.net)}">${pct(b.net, 1)} · ${b.wr.toFixed(0)}% W</div>
+    </td>`;
   }
 
   function compactTfCell(tfObj, tfId) {
@@ -2294,6 +2340,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
       ${tradeToggleCell(r)}
       <td class="right mono">${num(r.c)}</td>
       <td class="right mono ${clsPnL(chg)}">${pct(chg)}</td>
+      ${bestTfCell(r)}
       ${compactTfCell(r.tf && r.tf["30m"], "30m")}
       ${compactTfCell(r.tf && r.tf["1h"], "1h")}
       ${histSubCells(r.tf && r.tf["2h"], 4, "2h", "grp-l")}
@@ -2305,7 +2352,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
       <td class="mono dim">${age}</td>
       ${tradePnlCell(r)}
     </tr>`;
-    if (isExp) html += buildScreenerDetailRow(r, 19);
+    if (isExp) html += buildScreenerDetailRow(r, 20);
     return html;
   }
 
@@ -2335,6 +2382,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
       ${tradeToggleCell(r)}
       <td class="right mono">${num(r.c)}</td>
       <td class="right mono ${clsPnL(chg)}">${pct(chg)}</td>
+      ${bestTfCell(r)}
       <td>${tf ? `<span class="sig-pill ${sigClass(tf.s)}">${esc(sigText(tf.s))}</span>${newB}` : "—"}</td>
       <td class="mono pos">${tf ? tf.bs : "—"}</td>
       <td class="mono neg">${tf ? tf.ss : "—"}</td>
@@ -2343,7 +2391,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
       ${indCells}
       ${tradePnlCell(r)}
     </tr>`;
-    if (isExp) html += buildScreenerDetailRow(r, 18);
+    if (isExp) html += buildScreenerDetailRow(r, 19);
     return html;
   }
 
@@ -3564,12 +3612,12 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
         D.backtest = (j && j.backtest) || {};
         META.bt_updated = (j && j.updated_ist) || "";
         BT_SUMMARY_STATE.status = "ok";
-        if (state.page === "backtest") renderBacktest();
+        renderActivePage();
       })
       .catch(err => {
         BT_SUMMARY_STATE.status = "error";
         BT_SUMMARY_STATE.err = err.message || String(err);
-        if (state.page === "backtest") renderBacktest();
+        renderActivePage();
       });
   }
 
