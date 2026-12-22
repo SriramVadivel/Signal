@@ -2,14 +2,14 @@ name: Daily Stock Scan
 
 on:
   schedule:
-    # US market (9:30-16:00 ET): :35 past each hour, 14:00-21:00 UTC, Mon-Fri (covers EDT and EST).
-    - cron: "*/30 * * * *"
-    # NSE India (9:15-15:30 IST = 03:45-10:00 UTC): comment the US line above and use this instead.
-    # - cron: "20 4-10 * * 1-5"
+    # NSE India trading window 09:15-15:30 IST (03:45-10:00 UTC), Mon-Fri.
+    # First run 09:45 IST (+30 min after open), then every 30 min, last run at 15:30 IST (close).
+    - cron: "15,45 4-9 * * 1-5"   # 09:45 -> 15:15 IST
+    - cron: "0 10 * * 1-5"        # 15:30 IST (market close)
   workflow_dispatch:
 
 permissions:
-  contents: write      # needed to push the updated HTML
+  contents: write # needed to push the updated HTML
 
 concurrency:
   group: stock-scan
@@ -18,7 +18,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -41,11 +41,11 @@ jobs:
 
       - name: Commit and push results
         run: |
-          git config user.name  "github-actions[bot]"
+          git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add index.html
-          test -d bt_trades && git add -A bt_trades
-          test -f alert_state.json && git add alert_state.json
+          if [ -d bt_trades ]; then git add -A bt_trades; fi
+          if [ -f alert_state.json ]; then git add alert_state.json; fi
           if git diff --staged --quiet; then
             echo "No changes to commit"
           else
