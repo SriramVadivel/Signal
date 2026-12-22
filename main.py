@@ -22,6 +22,8 @@ Timeframes generated: 30m, 1h, 2h, 4h, 1D, 1W, 1M
 Flow: yfinance (batched) -> signals -> Telegram -> index.html                        (RUN_MODE=scan, every 30 min)
       yfinance (batched) -> signals -> backtest -> bt_summary.json + bt_trades/     (RUN_MODE=backtest, daily)
   RUN_MODE=full does both in one run (default when unset, handy for local runs).
+Price data is cached in data_cache/ (parquet). Each run only downloads the NEW bars since the last run
+(plus a small overlap) and merges them with the cached history - see fetch_interval_cached().
 """
 from __future__ import annotations
 
@@ -30,6 +32,7 @@ import json
 import logging
 import math
 import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -64,6 +67,17 @@ PERIOD_30M = os.getenv("PERIOD_30M", "60d")   # Yahoo Finance max for 30m is 60d
 PERIOD_1H = os.getenv("PERIOD_1H", "1y")      # Yahoo Finance max for 1h is 730d
 PERIOD_1D = os.getenv("PERIOD_1D", "5y")      # Gives warm EMA200 on 1D/1W & ~60 bars on 1M
 BATCH_SIZE = max(1, int(os.getenv("BATCH_SIZE", "50") or 50))
+
+# --- Incremental OHLCV cache ---
+# INCREMENTAL_FETCH=1 : download only new bars and merge with data_cache/ (0 = always full download)
+# FULL_REFRESH=1      : ignore the cache and re-download everything (then re-seed the cache)
+# FULL_REFRESH_DAYS   : automatic full refresh when the last full download is older than this
+INCREMENTAL_FETCH = os.getenv("INCREMENTAL_FETCH", "1") != "0"
+FULL_REFRESH = os.getenv("FULL_REFRESH", "0") == "1"
+FULL_REFRESH_DAYS = float(os.getenv("FULL_REFRESH_DAYS", "7") or 7)
+CACHE_DIR = Path(os.getenv("DATA_CACHE_DIR", BASE_DIR / "data_cache"))
+CACHE_VERSION = 1
+ADJ_TOLERANCE = float(os.getenv("ADJ_TOLERANCE", "0.01") or 0.01)  # overlap Close mismatch => split/bonus => refetch
 BATCH_RETRIES = max(1, int(os.getenv("BATCH_RETRIES", "3") or 3))
 BATCH_SLEEP = float(os.getenv("BATCH_SLEEP", "0.5") or 0.5)
 ALLOW_PARTIAL_BAR = os.getenv("ALLOW_PARTIAL_BAR", "0") == "1"
@@ -339,10 +353,13 @@ def _extract_ticker_df(raw: pd.DataFrame, ticker: str, single: bool) -> pd.DataF
 
 
 def fetch_interval_batched(
-    tickers: list[str], interval: str, period: str, min_bars: int = 20
+    tickers: list[str], interval: str, period: str, min_bars: int = 20, start: str | None = None
 ) -> dict[str, pd.DataFrame]:
-    """Chunked, retry-resilient Yahoo Finance OHLCV downloader."""
+    """Chunked, retry-resilient Yahoo Finance OHLCV downloader.
+    If `start` (YYYY-MM-DD) is given only bars from that date are requested, otherwise `period` is used."""
     out: dict[str, pd.DataFrame] = {}
+    plabel = f"from {start}" if start else period
+    dl_range = {"start": start} if start else {"period": period}
     total_chunks = math.ceil(len(tickers) / BATCH_SIZE) if tickers else 0
 
     for idx_chunk in range(total_chunks):
@@ -352,7 +369,7 @@ def fetch_interval_batched(
             try:
                 raw = yf.download(
                     chunk if len(chunk) > 1 else chunk[0],
-                    period=period,
+                    **dl_range,
                     interval=interval,
                     group_by="ticker",
                     auto_adjust=False,
@@ -363,12 +380,12 @@ def fetch_interval_batched(
                     break
                 log.warning(
                     "[%s %s] chunk %d/%d empty (attempt %d/%d)",
-                    interval, period, idx_chunk + 1, total_chunks, attempt, BATCH_RETRIES,
+                    interval, plabel, idx_chunk + 1, total_chunks, attempt, BATCH_RETRIES,
                 )
             except Exception as exc:
                 log.warning(
                     "[%s %s] chunk %d/%d error (attempt %d/%d): %s",
-                    interval, period, idx_chunk + 1, total_chunks, attempt, BATCH_RETRIES, exc,
+                    interval, plabel, idx_chunk + 1, total_chunks, attempt, BATCH_RETRIES, exc,
                 )
             if attempt < BATCH_RETRIES:
                 time.sleep(2.0 * attempt)
@@ -392,15 +409,207 @@ def fetch_interval_batched(
 
         log.info(
             "[%s %s] chunk %d/%d -> %d/%d tickers ok",
-            interval, period, idx_chunk + 1, total_chunks, found, len(chunk),
+            interval, plabel, idx_chunk + 1, total_chunks, found, len(chunk),
         )
         if idx_chunk + 1 < total_chunks and BATCH_SLEEP > 0:
             time.sleep(BATCH_SLEEP)
 
     missing = len(tickers) - len(out)
     if missing > 0:
-        log.warning("[%s %s] %d/%d tickers missing or insufficient bars", interval, period, missing, len(tickers))
+        log.warning("[%s %s] %d/%d tickers missing or insufficient bars", interval, plabel, missing, len(tickers))
     return out
+
+
+# ----------------------------------------------------------------------------
+# Incremental OHLCV cache: download only NEW bars, merge with stored history
+# ----------------------------------------------------------------------------
+_OHLCV = ["Open", "High", "Low", "Close", "Volume"]
+# limit_days: Yahoo's max look-back for the interval | overlap_days: bars re-downloaded to repair the last
+# (previously forming) bar and to verify prices haven't been adjusted | cohort_gap_days: older than the rest => full
+_INTERVAL_CFG: dict[str, dict[str, Any]] = {
+    "30m": {"limit_days": 57, "overlap_days": 2, "cohort_gap_days": 4},
+    "1h":  {"limit_days": 700, "overlap_days": 2, "cohort_gap_days": 4},
+    "1d":  {"limit_days": None, "overlap_days": 7, "cohort_gap_days": 10},
+}
+
+
+def _period_days(period: str) -> int:
+    m = re.fullmatch(r"\s*(\d+)\s*(d|wk|mo|y)\s*", period.lower())
+    if not m:
+        return 3650
+    n, unit = int(m.group(1)), m.group(2)
+    return n * {"d": 1, "wk": 7, "mo": 31, "y": 366}[unit]
+
+
+def _utc(ts: Any) -> pd.Timestamp:
+    ts = pd.Timestamp(ts)
+    return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+
+
+def _cache_paths(interval: str) -> tuple[Path, Path]:
+    return CACHE_DIR / f"ohlcv_{interval}.parquet", CACHE_DIR / f"ohlcv_{interval}.json"
+
+
+def _load_cache(interval: str, period: str) -> tuple[dict[str, pd.DataFrame], dict[str, Any]]:
+    pq, mf = _cache_paths(interval)
+    if not (pq.exists() and mf.exists()):
+        return {}, {}
+    try:
+        meta = json.loads(mf.read_text(encoding="utf-8"))
+        if meta.get("version") != CACHE_VERSION or meta.get("period") != period:
+            log.info("[%s] cache ignored (version/period changed)", interval)
+            return {}, {}
+        flat = pd.read_parquet(pq)
+        out: dict[str, pd.DataFrame] = {}
+        for t, g in flat.groupby("ticker", sort=False):
+            ts = pd.to_datetime(g["ts"].to_numpy(dtype="int64"), unit="ns")
+            tz = str(g["tz"].iloc[0])
+            if tz:
+                ts = ts.tz_localize("UTC").tz_convert(tz)
+            df = g[_OHLCV].astype("float64").copy()
+            df.index = ts
+            out[str(t)] = df.sort_index()
+        return out, meta
+    except Exception as exc:  # corrupt / incompatible cache must never break the run
+        log.warning("[%s] cache unreadable (%s) - falling back to full download", interval, exc)
+        return {}, {}
+
+
+def _save_cache(interval: str, period: str, frames: dict[str, pd.DataFrame], full_at: str) -> None:
+    if not frames:
+        return
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        parts = []
+        for t, df in frames.items():
+            idx = df.index
+            tz = str(idx.tz) if idx.tz is not None else ""
+            ts = idx.tz_convert("UTC").tz_localize(None) if idx.tz is not None else idx
+            part = df[_OHLCV].copy()
+            part.insert(0, "tz", tz)
+            part.insert(0, "ts", ts.as_unit("ns").asi8)
+            part.insert(0, "ticker", t)
+            parts.append(part.reset_index(drop=True))
+        pq, mf = _cache_paths(interval)
+        tmp = pq.with_suffix(".tmp")
+        pd.concat(parts, ignore_index=True).to_parquet(tmp, index=False, compression="zstd")
+        os.replace(tmp, pq)
+        mf.write_text(json.dumps({
+            "version": CACHE_VERSION, "period": period, "full_at": full_at,
+            "saved_at": datetime.now(timezone.utc).isoformat(), "tickers": len(frames),
+        }), encoding="utf-8")
+    except Exception as exc:
+        log.warning("[%s] could not write cache: %s", interval, exc)
+
+
+def _merge_bars(old: pd.DataFrame, new: pd.DataFrame) -> pd.DataFrame | None:
+    """Merge freshly downloaded bars into cached history. Returns None => cache unusable for this ticker."""
+    if (old.index.tz is None) != (new.index.tz is None):
+        return None
+    if new.index.tz is not None:
+        new = new.copy()
+        new.index = new.index.tz_convert(old.index.tz)
+    ov = old.index.intersection(new.index)
+    if len(ov):
+        a = old.loc[ov, "Close"].to_numpy(dtype=float)
+        b = new.loc[ov, "Close"].to_numpy(dtype=float)
+        ok = np.isfinite(a) & np.isfinite(b) & (a > 0)
+        if ok.any() and float(np.max(np.abs(b[ok] / a[ok] - 1.0))) > ADJ_TOLERANCE:
+            return None  # price history was re-based (split / bonus) => cached bars are stale
+    comb = pd.concat([old, new])
+    comb = comb[~comb.index.duplicated(keep="last")].sort_index()  # fresh bar wins over cached bar
+    return comb
+
+
+def fetch_interval_cached(
+    tickers: list[str], interval: str, period: str, min_bars: int = 20
+) -> dict[str, pd.DataFrame]:
+    """
+    Same result as fetch_interval_batched(), but re-uses previously downloaded bars:
+      1. load cached history from data_cache/
+      2. download only bars since (oldest cached bar of the cohort - overlap)  -> a few KB instead of MBs
+      3. merge (fresh wins), trim to `period`, save the cache
+    Falls back to a full download for: new tickers, stale tickers, split/bonus-adjusted tickers,
+    a changed PERIOD, an unreadable cache, FULL_REFRESH=1 or a cache older than FULL_REFRESH_DAYS.
+    """
+    cfg = _INTERVAL_CFG.get(interval)
+    if not INCREMENTAL_FETCH or cfg is None or not tickers:
+        return fetch_interval_batched(tickers, interval, period, min_bars=min_bars)
+
+    t0 = time.time()
+    now = pd.Timestamp.now(tz="UTC")
+    cache, meta = _load_cache(interval, period)
+
+    force_full = FULL_REFRESH
+    if not force_full and cache:
+        try:
+            age = (now - _utc(meta.get("full_at"))).total_seconds() / 86400
+            force_full = age > FULL_REFRESH_DAYS
+        except Exception:
+            force_full = True
+    usable = {} if force_full else {t: df for t, df in cache.items() if t in set(tickers) and len(df)}
+
+    full_list = [t for t in tickers if t not in usable]
+    n_new = len(full_list)
+    stale: list[str] = []
+    fresh: list[str] = []
+    delta_start: str | None = None
+    if usable:
+        last_utc = {t: _utc(df.index[-1]) for t, df in usable.items()}
+        cohort_last = max(last_utc.values())
+        gap = pd.Timedelta(days=cfg["cohort_gap_days"])
+        stale = [t for t, ts in last_utc.items() if cohort_last - ts > gap]
+        fresh = [t for t in usable if t not in stale]
+        if fresh:
+            start_ts = min(last_utc[t] for t in fresh) - pd.Timedelta(days=cfg["overlap_days"])
+            if cfg["limit_days"] and (now - start_ts).days > cfg["limit_days"]:
+                stale += fresh  # cache older than Yahoo's look-back for this interval
+                fresh = []
+            else:
+                delta_start = start_ts.strftime("%Y-%m-%d")
+        full_list += stale
+
+    merged: dict[str, pd.DataFrame] = {}
+    n_added = 0
+    redo: list[str] = []
+    if fresh and delta_start:
+        delta = fetch_interval_batched(fresh, interval, period, min_bars=1, start=delta_start)
+        if not delta:
+            log.warning("[%s] incremental download returned no bars (market closed or Yahoo issue) - using cache", interval)
+        for t in fresh:
+            old, new = usable[t], delta.get(t)
+            if new is None or new.empty:
+                merged[t] = old
+                continue
+            comb = _merge_bars(old, new)
+            if comb is None:
+                redo.append(t)
+                continue
+            n_added += max(0, len(comb) - len(old))
+            merged[t] = comb
+        full_list += redo
+
+    full: dict[str, pd.DataFrame] = {}
+    if full_list:
+        full = fetch_interval_batched(full_list, interval, period, min_bars=min_bars)
+
+    allf = {**merged, **full}
+    keep_days = _period_days(period)
+    trimmed: dict[str, pd.DataFrame] = {}
+    for t, df in allf.items():
+        cutoff = df.index[-1] - pd.Timedelta(days=keep_days)
+        trimmed[t] = df[df.index >= cutoff]
+
+    full_at = now.isoformat() if (not usable) else str(meta.get("full_at") or now.isoformat())
+    _save_cache(interval, period, trimmed, full_at)
+
+    log.info(
+        "[%s] cache: %d reused (+%d new bars) | %d new tickers | %d stale/adjusted refetched | %s | %.1fs",
+        interval, len(merged), n_added, n_new, len(stale) + len(redo),
+        "FULL refresh" if force_full else (f"delta from {delta_start}" if delta_start else "cold start (no cache)"),
+        time.time() - t0,
+    )
+    return {t: df for t, df in trimmed.items() if t in set(tickers) and len(df) >= min_bars}
 
 
 def resample_nse_intraday(df_1h: pd.DataFrame, hours: int) -> pd.DataFrame:
@@ -3767,10 +3976,10 @@ def main() -> None:
         log.error("No tickers found — aborting")
         return
 
-    # 3 batched native downloads cover all 7 required timeframes
-    raw_30m = fetch_interval_batched(tickers, "30m", PERIOD_30M, min_bars=TF_MAP["30m"]["min_bars"])
-    raw_1h = fetch_interval_batched(tickers, "1h", PERIOD_1H, min_bars=TF_MAP["1h"]["min_bars"])
-    raw_1d = fetch_interval_batched(tickers, "1d", PERIOD_1D, min_bars=TF_MAP["1D"]["min_bars"])
+    # 3 native intervals (30m / 1h / 1d) cover all 7 timeframes; each is loaded from cache + new bars only
+    raw_30m = fetch_interval_cached(tickers, "30m", PERIOD_30M, min_bars=TF_MAP["30m"]["min_bars"])
+    raw_1h = fetch_interval_cached(tickers, "1h", PERIOD_1H, min_bars=TF_MAP["1h"]["min_bars"])
+    raw_1d = fetch_interval_cached(tickers, "1d", PERIOD_1D, min_bars=TF_MAP["1D"]["min_bars"])
 
     tf_frames: dict[str, dict[str, pd.DataFrame]] = {
         "30m": raw_30m,
