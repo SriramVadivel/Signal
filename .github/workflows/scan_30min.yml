@@ -7,9 +7,15 @@ on:
     - cron: "15,45 4-9 * * 1-5"   # 09:45 -> 15:15 IST
     - cron: "0 10 * * 1-5"        # 15:30 IST (market close)
   workflow_dispatch:
+    inputs:
+      full_refresh:
+        description: "Ignore the price cache and re-download all history"
+        type: boolean
+        default: false
 
 permissions:
-  contents: write # needed to push the updated HTML
+  contents: write   # push index.html
+  actions: write    # prune old price-data caches
 
 concurrency:
   group: stock-scan
@@ -29,9 +35,20 @@ jobs:
 
       - run: pip install -r requirements.txt
 
+      # Price history from the previous run. Only NEW bars are downloaded; the rest comes from here.
+      # A new cache entry is saved at the end of every successful run (the newest one is restored next time).
+      - name: Restore price-data cache
+        uses: actions/cache@v4
+        with:
+          path: data_cache
+          key: ohlcv-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ohlcv-
+
       - name: Run scanner (signals + Telegram + index.html, no backtest)
         env:
           RUN_MODE: scan
+          FULL_REFRESH: ${{ inputs.full_refresh && '1' || '0' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           # Optional repository variable INTERVAL / ALERT_TIMEFRAME for Telegram alerts:
@@ -58,3 +75,14 @@ jobs:
             sleep $((i * 5))
           done
           [ "$pushed" = "1" ] || { echo "Push failed after 3 attempts"; exit 1; }
+
+      # Keep the cache list small: delete all but the 2 newest price-data caches (the new one is saved after this step).
+      - name: Prune old price-data caches
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh cache list --key ohlcv- --sort created_at --order desc --limit 100 --json id --jq '.[2:][].id' \
+            | xargs -r -n1 gh cache delete
