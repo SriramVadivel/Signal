@@ -1,4 +1,4 @@
-name: Daily Stock Scan
+name: 30-Min Scan
 
 on:
   schedule:
@@ -29,12 +29,13 @@ jobs:
 
       - run: pip install -r requirements.txt
 
-      - name: Run scanner
+      - name: Run scanner (signals + Telegram + index.html, no backtest)
         env:
+          RUN_MODE: scan
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          # Optional: set repository variable ALERT_TIMEFRAME (or INTERVAL) for Telegram alerts
-          # e.g. 1D (default), 30m, 1h, 2h, 4h, 1W, 1M. Dashboard always computes all 7 timeframes.
+          # Optional repository variable INTERVAL / ALERT_TIMEFRAME for Telegram alerts:
+          # 1d (default), 30m, 1h, 2h, 4h, 1w, 1mo. The dashboard always computes all 7 timeframes.
           INTERVAL: ${{ vars.INTERVAL || '1d' }}
           BATCH_SIZE: ${{ vars.BATCH_SIZE || '50' }}
         run: python main.py
@@ -44,12 +45,16 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add index.html
-          if [ -d bt_trades ]; then git add -A bt_trades; fi
           if [ -f alert_state.json ]; then git add alert_state.json; fi
           if git diff --staged --quiet; then
             echo "No changes to commit"
-          else
-            git commit -m "Update screener results [skip ci]"
-            git pull --rebase origin "${GITHUB_REF_NAME}"
-            git push
+            exit 0
           fi
+          git commit -m "Update screener results [skip ci]"
+          pushed=0
+          for i in 1 2 3; do
+            if git pull --rebase origin "${GITHUB_REF_NAME}" && git push; then pushed=1; break; fi
+            git rebase --abort 2>/dev/null || true
+            sleep $((i * 5))
+          done
+          [ "$pushed" = "1" ] || { echo "Push failed after 3 attempts"; exit 1; }
