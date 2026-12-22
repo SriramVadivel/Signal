@@ -19,7 +19,9 @@ Timeframes generated: 30m, 1h, 2h, 4h, 1D, 1W, 1M
       Page 3: Stock Universe (universe.csv)
       Page 4: Trade Journal & Performance Analytics (Export / Import JSON)
 
-Flow: yfinance (batched) -> signals + history + backtest -> Telegram -> index.html
+Flow: yfinance (batched) -> signals -> Telegram -> index.html                        (RUN_MODE=scan, every 30 min)
+      yfinance (batched) -> signals -> backtest -> bt_summary.json + bt_trades/     (RUN_MODE=backtest, daily)
+  RUN_MODE=full does both in one run (default when unset, handy for local runs).
 """
 from __future__ import annotations
 
@@ -67,6 +69,16 @@ BATCH_SLEEP = float(os.getenv("BATCH_SLEEP", "0.5") or 0.5)
 ALLOW_PARTIAL_BAR = os.getenv("ALLOW_PARTIAL_BAR", "0") == "1"
 DEFAULT_ALLOC = float(os.getenv("DEFAULT_ALLOC", "10000") or 10000)
 BACKTEST_MONTHS = int(os.getenv("BACKTEST_MONTHS", "6") or 6)
+# RUN_MODE:
+#   scan     -> signals + Telegram alerts + index.html. NO backtest simulation, no bt_* writes.
+#   backtest -> backtest only: writes bt_summary.json + bt_trades/*.json. No Telegram, no index.html.
+#   full     -> both in one run (default when RUN_MODE is unset, e.g. local runs).
+RUN_MODE = (os.getenv("RUN_MODE", "full") or "full").strip().lower()
+if RUN_MODE not in {"scan", "backtest", "full"}:
+    RUN_MODE = "full"
+DO_SCAN = RUN_MODE in {"scan", "full"}
+DO_BACKTEST = RUN_MODE in {"backtest", "full"}
+BT_SUMMARY_FILE = Path(os.getenv("BT_SUMMARY_FILE", BASE_DIR / "bt_summary.json"))
 
 # Primary timeframe used for Telegram alerts (maps env INTERVAL cleanly)
 _TF_ALIAS = {
@@ -934,6 +946,38 @@ def write_bt_trade_files(bt_trades_all: dict[str, dict[str, list[list[Any]]]]) -
             except OSError:
                 pass
     return len(expected), total_bytes / (1024 * 1024)
+
+
+def write_bt_summary(backtest_map: dict[str, dict[str, list[Any]]]) -> float:
+    """Write compact backtest summary (all tickers x timeframes) used by dashboard Page 2."""
+    now_ist = datetime.now(timezone.utc).astimezone(IST)
+    doc = {
+        "updated_ist": now_ist.strftime("%Y-%m-%d %H:%M"),
+        "months": BACKTEST_MONTHS,
+        "backtest": backtest_map,
+    }
+    raw = json.dumps(doc, separators=(",", ":"), ensure_ascii=False, sort_keys=True)
+    BT_SUMMARY_FILE.write_text(raw, encoding="utf-8")
+    return len(raw.encode("utf-8")) / 1024
+
+
+def load_bt_summary() -> dict[str, Any]:
+    try:
+        return json.loads(BT_SUMMARY_FILE.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def load_bt_trade_files() -> dict[str, Any]:
+    """Read bt_trades/*.json back (only needed when EMBED_BT_TRADES=1 in scan mode)."""
+    out: dict[str, Any] = {}
+    if BT_TRADES_DIR.exists():
+        for fp in BT_TRADES_DIR.glob("*.json"):
+            try:
+                out[fp.stem] = json.loads(fp.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+    return out
 
 
 def summarize_for_telegram(ticker: str, sig: pd.DataFrame) -> dict[str, Any]:
@@ -2006,7 +2050,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     const el = document.getElementById("sc-notice");
     const missingTfs = TFS.filter(tf => !(D.screener || []).some(r => r.tf && r.tf[tf.id]));
     if (META.seeded_from_legacy) {
-      el.innerHTML = `<div class="notice"><span><b>Seeded snapshot:</b> Showing latest live 1D data & full 500-stock universe. Push and run the updated <code>daily_scan.yml</code> workflow (<code>python main.py</code>) to populate all 7 timeframes, historical lookbacks, and 6-month backtest stats.</span></div>`;
+      el.innerHTML = `<div class="notice"><span><b>Seeded snapshot:</b> Showing latest live 1D data & full 500-stock universe. Push and run the <code>scan_30min.yml</code> workflow (<code>RUN_MODE=scan python main.py</code>) to populate all 7 timeframes, historical lookbacks, and 6-month backtest stats.</span></div>`;
     } else if (missingTfs.length === TFS.length) {
       el.innerHTML = `<div class="notice"><span>No screener data loaded yet. Run <code>python main.py</code> to fetch NSE multi-timeframe data.</span></div>`;
     } else {
@@ -2432,7 +2476,9 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     const tickers = Object.keys(btObj);
     const notice = document.getElementById("bt-notice");
     if (!tickers.length) {
-      notice.innerHTML = `<div class="notice"><span><b>No 6-month backtest data yet.</b> Run <code>python main.py</code> (or trigger <code>daily_scan.yml</code>) to compute 6-month backtest metrics across all 7 timeframes.</span></div>`;
+      notice.innerHTML = BT_SUMMARY_STATE.status === "loading"
+        ? `<div class="notice" style="background:var(--accent-bg);border-color:rgba(56,189,248,.3);color:#bae6fd;"><span>Loading backtest results…</span></div>`
+        : `<div class="notice"><span><b>No 6-month backtest data yet.</b> Run the <code>Backtest Scan</code> workflow (<code>backtest_scan.yml</code>, or <code>RUN_MODE=backtest python main.py</code>) to compute backtest metrics across all 7 timeframes.${BT_SUMMARY_STATE.err ? ` <span class="dim">(${esc(BT_SUMMARY_STATE.err)})</span>` : ""}</span></div>`;
       document.getElementById("bt-kpis").innerHTML = "";
       document.getElementById("bt-tf-strip").innerHTML = "";
       document.getElementById("bt-table").innerHTML = "";
@@ -2450,7 +2496,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
 
     notice.innerHTML = tfFilter === "30m"
       ? `<div class="notice" style="background:var(--accent-bg);border-color:rgba(56,189,248,.3);color:#bae6fd;"><span><b>30m window note:</b> Yahoo Finance limits 30-minute bars to the last <b>60 days</b>. All other timeframes cover the full 6-month window.</span></div>`
-      : `<div class="notice" style="background:var(--accent-bg);border-color:rgba(56,189,248,.25);color:#bae6fd;"><span>Virtual portfolio uses <b>${inr(state.alloc)}</b> fixed allocation per signal (long-only: enter on NEW BUY, exit on NEW SELL; open positions marked-to-market). 30m reflects last 60d max (Yahoo limit).</span></div>`;
+      : `<div class="notice" style="background:var(--accent-bg);border-color:rgba(56,189,248,.25);color:#bae6fd;"><span>Virtual portfolio uses <b>${inr(state.alloc)}</b> fixed allocation per signal (long-only: enter on NEW BUY, exit on NEW SELL; open positions marked-to-market). 30m reflects last 60d max (Yahoo limit).${META.bt_updated ? ` Last backtest run: <b>${esc(META.bt_updated)} IST</b>.` : ""}</span></div>`;
 
     // Build timeframe summary cards across sector/cap/search filtered tickers
     const baseTickers = tickers.filter(t => {
@@ -2745,7 +2791,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
       if (err) {
         return `<div class="bt-trades-box">
           <div class="bt-trades-title" style="color:var(--warn);">Could not load trade log for ${esc(ticker)} (${esc(tf)})</div>
-          <div class="muted" style="font-size:12px;margin-top:4px;">${esc(err)}<br>If you haven't re-run the updated <code>python main.py</code> / <code>daily_scan.yml</code> workflow yet, run it so <code>bt_trades/${esc(ticker)}.json</code> is generated. If viewing locally via <code>file://</code>, browsers block <code>fetch()</code> — use GitHub Pages or a local HTTP server (e.g. <code>python -m http.server</code>).</div>
+          <div class="muted" style="font-size:12px;margin-top:4px;">${esc(err)}<br>If you haven't run the <code>backtest_scan.yml</code> workflow (<code>RUN_MODE=backtest python main.py</code>) yet, run it so <code>bt_trades/${esc(ticker)}.json</code> is generated. If viewing locally via <code>file://</code>, browsers block <code>fetch()</code> — use GitHub Pages or a local HTTP server (e.g. <code>python -m http.server</code>).</div>
         </div>`;
       }
       return `<div class="bt-trades-box"><div class="muted">Loading individual trades for <b>${esc(ticker)} (${esc(tf)})</b>…</div></div>`;
@@ -3504,8 +3550,32 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     }
   });
 
+  // ---------------- Lazy-load backtest summary (written by the Backtest workflow) ----------------
+  const BT_SUMMARY_STATE = { status: "idle", err: "" };
+  function loadBtSummary() {
+    if (Object.keys(D.backtest || {}).length || !META.bt_summary_file) return;
+    BT_SUMMARY_STATE.status = "loading";
+    fetch(`${META.bt_summary_file}?_=${Date.now()}`)
+      .then(res => {
+        if (!res.ok) throw new Error(`HTTP ${res.status} (${META.bt_summary_file})`);
+        return res.json();
+      })
+      .then(j => {
+        D.backtest = (j && j.backtest) || {};
+        META.bt_updated = (j && j.updated_ist) || "";
+        BT_SUMMARY_STATE.status = "ok";
+        if (state.page === "backtest") renderBacktest();
+      })
+      .catch(err => {
+        BT_SUMMARY_STATE.status = "error";
+        BT_SUMMARY_STATE.err = err.message || String(err);
+        if (state.page === "backtest") renderBacktest();
+      });
+  }
+
   // Boot
   initSelectors();
+  loadBtSummary();
   const initialHash = (location.hash || "").replace("#", "");
   switchPage(["screener","backtest","universe","trades"].includes(initialHash) ? initialHash : "screener");
 })();
@@ -3525,7 +3595,7 @@ def build_payload(
     tf_frames: dict[str, dict[str, pd.DataFrame]],
     failed: list[str],
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, dict[str, list[list[Any]]]]]:
-    """Run signal engine & backtest across all tickers and timeframes."""
+    """Run signal engine (DO_SCAN) and/or backtest (DO_BACKTEST) across all tickers and timeframes."""
     screener_rows: list[dict[str, Any]] = []
     backtest_map: dict[str, dict[str, list[Any]]] = {}
     bt_trades_all: dict[str, dict[str, list[list[Any]]]] = {}
@@ -3537,6 +3607,7 @@ def build_payload(
         bt_trades_per_tf: dict[str, list[list[Any]]] = {}
         latest_close: float | None = None
         latest_chg: float | None = None
+        got_any = False
 
         for tdef in TIMEFRAMES:
             tf_id = tdef["id"]
@@ -3545,19 +3616,30 @@ def build_payload(
                 continue
             try:
                 sig = compute_signals(df)
-                tf_summary[tf_id] = compact_tf_summary(sig, tf_id)
-                bt_sum, bt_tr = backtest_signals(sig, tf_id, months=BACKTEST_MONTHS)
-                bt_per_tf[tf_id] = bt_sum
-                if bt_tr:
-                    bt_trades_per_tf[tf_id] = bt_tr
-                if tf_id == ALERT_TIMEFRAME:
-                    alert_results.append(summarize_for_telegram(t, sig))
+                got_any = True
+                if DO_SCAN:
+                    tf_summary[tf_id] = compact_tf_summary(sig, tf_id)
+                    if tf_id == ALERT_TIMEFRAME:
+                        alert_results.append(summarize_for_telegram(t, sig))
+                if DO_BACKTEST:
+                    bt_sum, bt_tr = backtest_signals(sig, tf_id, months=BACKTEST_MONTHS)
+                    bt_per_tf[tf_id] = bt_sum
+                    if bt_tr:
+                        bt_trades_per_tf[tf_id] = bt_tr
             except Exception as exc:
                 log.warning("%s [%s]: signal/backtest failed: %s", t, tf_id, exc)
 
-        if not tf_summary:
+        if not got_any:
             if t not in failed:
                 failed.append(t)
+            continue
+
+        if DO_BACKTEST:
+            if bt_per_tf:
+                backtest_map[t] = bt_per_tf
+            if bt_trades_per_tf:
+                bt_trades_all[t] = bt_trades_per_tf
+        if not DO_SCAN:
             continue
 
         # Prefer 1D close/change for ticker header & Universe merge
@@ -3582,10 +3664,6 @@ def build_payload(
             "p": latest_chg,
             "tf": tf_summary,
         })
-        if bt_per_tf:
-            backtest_map[t] = bt_per_tf
-        if bt_trades_per_tf:
-            bt_trades_all[t] = bt_trades_per_tf
 
     now_utc = datetime.now(timezone.utc)
     now_ist = now_utc.astimezone(IST)
@@ -3601,6 +3679,8 @@ def build_payload(
             "min_sell": MIN_SELL_SCORE,
             "score_cap": SCORE_CAP,
             "default_alloc": DEFAULT_ALLOC,
+            "run_mode": RUN_MODE,
+            "bt_summary_file": BT_SUMMARY_FILE.name,
             "timeframes": [
                 {
                     "id": t["id"],
@@ -3631,8 +3711,8 @@ def main() -> None:
     universe_rows, universe_lookup = load_universe()
     tickers = read_tickers()
     log.info(
-        "Loaded %d tickers (universe=%d) | alert_tf=%s | batch_size=%d",
-        len(tickers), len(universe_rows), ALERT_TIMEFRAME, BATCH_SIZE,
+        "RUN_MODE=%s | loaded %d tickers (universe=%d) | alert_tf=%s | batch_size=%d",
+        RUN_MODE, len(tickers), len(universe_rows), ALERT_TIMEFRAME, BATCH_SIZE,
     )
 
     if not tickers:
@@ -3680,11 +3760,32 @@ def main() -> None:
     failed = [t for t in tickers if t not in any_data]
 
     payload, alert_results, bt_trades_all = build_payload(tickers, universe_rows, universe_lookup, tf_frames, failed)
+
+    # ---- backtest outputs (RUN_MODE=backtest | full)
+    if DO_BACKTEST:
+        kb = write_bt_summary(payload["backtest"])
+        log.info("Wrote %s (%.1f KB, %d tickers)", BT_SUMMARY_FILE, kb, len(payload["backtest"]))
+        if not EMBED_BT_TRADES:
+            n_files, mb = write_bt_trade_files(bt_trades_all)
+            log.info("Wrote %d per-ticker backtest trade files to %s (%.2f MB total)", n_files, BT_TRADES_DIR, mb)
+
+    # ---- backtest-only run: no Telegram, no dashboard rewrite
+    if RUN_MODE == "backtest":
+        log.info("Backtest run finished in %.1fs", time.time() - t0)
+        return
+
+    # ---- scan outputs (RUN_MODE=scan | full)
     notify(alert_results)
 
-    if not EMBED_BT_TRADES:
-        n_files, mb = write_bt_trade_files(bt_trades_all)
-        log.info("Wrote %d per-ticker backtest trade files to %s (%.2f MB total)", n_files, BT_TRADES_DIR, mb)
+    if RUN_MODE == "scan" and EMBED_BT_TRADES:
+        # local file:// use: embed the latest stored backtest results into index.html
+        stored = load_bt_summary()
+        payload["backtest"] = stored.get("backtest", {})
+        payload["backtest_trades"] = load_bt_trade_files()
+        payload["meta"]["bt_updated"] = stored.get("updated_ist", "")
+    elif RUN_MODE == "full":
+        payload["meta"]["bt_updated"] = payload["meta"]["updated_ist"]
+    # (scan mode without embedding: the dashboard fetches bt_summary.json itself)
 
     OUTPUT_HTML.write_text(build_html(payload), encoding="utf-8")
     elapsed = time.time() - t0
