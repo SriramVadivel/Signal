@@ -1,0 +1,55 @@
+name: Backtest Scan
+
+on:
+  schedule:
+    # Once per trading day after the NSE close: 16:30 IST = 11:00 UTC, Mon-Fri.
+    # For weekly instead, use e.g. "0 11 * * 6" (Saturday 16:30 IST).
+    - cron: "0 11 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: write # needed to push backtest output
+
+concurrency:
+  group: stock-backtest
+  cancel-in-progress: false
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Run backtest (bt_summary.json + bt_trades/, no Telegram, no index.html)
+        env:
+          RUN_MODE: backtest
+          BATCH_SIZE: ${{ vars.BATCH_SIZE || '50' }}
+          BACKTEST_MONTHS: ${{ vars.BACKTEST_MONTHS || '6' }}
+        run: python main.py
+
+      - name: Commit and push backtest results
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bt_summary.json
+          if [ -d bt_trades ]; then git add -A bt_trades; fi
+          if git diff --staged --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+          git commit -m "Update backtest results [skip ci]"
+          pushed=0
+          for i in 1 2 3; do
+            if git pull --rebase origin "${GITHUB_REF_NAME}" && git push; then pushed=1; break; fi
+            git rebase --abort 2>/dev/null || true
+            sleep $((i * 5))
+          done
+          [ "$pushed" = "1" ] || { echo "Push failed after 3 attempts"; exit 1; }
