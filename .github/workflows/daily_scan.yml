@@ -3,7 +3,7 @@ name: Daily Stock Scan
 on:
   schedule:
     # US market (9:30-16:00 ET): :35 past each hour, 14:00-21:00 UTC, Mon-Fri (covers EDT and EST).
-    - cron: "*/5 * * * *"
+    - cron: "*/30 * * * *"
     # NSE India (9:15-15:30 IST = 03:45-10:00 UTC): comment the US line above and use this instead.
     # - cron: "20 4-10 * * 1-5"
   workflow_dispatch:
