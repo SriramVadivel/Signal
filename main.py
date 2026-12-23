@@ -185,6 +185,51 @@ TF_MAP = {tf["id"]: tf for tf in TIMEFRAMES}
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("scanner")
 
+# Structured run-health telemetry (embedded in index.html meta.health & bt_summary.json health)
+ERROR_ALERT_COOLDOWN_MIN = int(os.getenv("ERROR_ALERT_COOLDOWN_MIN", "120") or 120)
+_HEALTH: dict[str, Any] = {
+    "status": "ok",
+    "fetch": {},
+    "tf_stats": {},
+    "issues": [],
+    "elapsed_s": 0.0,
+}
+
+
+def _reset_health() -> None:
+    _HEALTH["status"] = "ok"
+    _HEALTH["fetch"] = {}
+    _HEALTH["tf_stats"] = {}
+    _HEALTH["issues"] = []
+    _HEALTH["elapsed_s"] = 0.0
+
+
+def _add_issue(
+    severity: str,
+    code: str,
+    title: str,
+    detail: str,
+    fix: str,
+    tickers: list[str] | None = None,
+) -> None:
+    _HEALTH["issues"].append({
+        "severity": severity,  # "error" | "warn" | "info"
+        "code": code,
+        "title": title,
+        "detail": detail,
+        "fix": fix,
+        "tickers": (tickers or [])[:25],
+        "ticker_count": len(tickers or []),
+    })
+    if severity == "error":
+        _HEALTH["status"] = "error"
+    elif severity == "warn" and _HEALTH["status"] == "ok":
+        _HEALTH["status"] = "warn"
+
+
+def _is_nse_market_open(now_ist: datetime) -> bool:
+    return now_ist.weekday() < 5 and (9, 15) <= (now_ist.hour, now_ist.minute) <= (15, 45)
+
 
 # ----------------------------------------------------------------------------
 # 1. Tickers & Universe Loading
@@ -361,11 +406,16 @@ def fetch_interval_batched(
     plabel = f"from {start}" if start else period
     dl_range = {"start": start} if start else {"period": period}
     total_chunks = math.ceil(len(tickers) / BATCH_SIZE) if tickers else 0
+    chunks_failed = 0
+    retries_used = 0
+    error_samples: list[str] = []
 
     for idx_chunk in range(total_chunks):
         chunk = tickers[idx_chunk * BATCH_SIZE: (idx_chunk + 1) * BATCH_SIZE]
         raw = None
         for attempt in range(1, BATCH_RETRIES + 1):
+            if attempt > 1:
+                retries_used += 1
             try:
                 raw = yf.download(
                     chunk if len(chunk) > 1 else chunk[0],
@@ -378,11 +428,17 @@ def fetch_interval_batched(
                 )
                 if raw is not None and not raw.empty:
                     break
+                msg = f"chunk {idx_chunk + 1}/{total_chunks} returned empty"
+                if len(error_samples) < 5:
+                    error_samples.append(msg)
                 log.warning(
-                    "[%s %s] chunk %d/%d empty (attempt %d/%d)",
-                    interval, plabel, idx_chunk + 1, total_chunks, attempt, BATCH_RETRIES,
+                    "[%s %s] %s (attempt %d/%d)",
+                    interval, plabel, msg, attempt, BATCH_RETRIES,
                 )
             except Exception as exc:
+                msg = f"chunk {idx_chunk + 1}/{total_chunks}: {type(exc).__name__}: {str(exc)[:120]}"
+                if len(error_samples) < 5:
+                    error_samples.append(msg)
                 log.warning(
                     "[%s %s] chunk %d/%d error (attempt %d/%d): %s",
                     interval, plabel, idx_chunk + 1, total_chunks, attempt, BATCH_RETRIES, exc,
@@ -391,6 +447,7 @@ def fetch_interval_batched(
                 time.sleep(2.0 * attempt)
 
         if raw is None or raw.empty:
+            chunks_failed += 1
             continue
 
         single = len(chunk) == 1
@@ -417,6 +474,14 @@ def fetch_interval_batched(
     missing = len(tickers) - len(out)
     if missing > 0:
         log.warning("[%s %s] %d/%d tickers missing or insufficient bars", interval, plabel, missing, len(tickers))
+
+    fstat = _HEALTH["fetch"].setdefault(interval, {})
+    fstat["chunks_total"] = fstat.get("chunks_total", 0) + total_chunks
+    fstat["chunks_failed"] = fstat.get("chunks_failed", 0) + chunks_failed
+    fstat["retries_used"] = fstat.get("retries_used", 0) + retries_used
+    if error_samples:
+        prev_s = fstat.get("error_samples", [])
+        fstat["error_samples"] = (prev_s + error_samples)[:6]
     return out
 
 
@@ -572,9 +637,11 @@ def fetch_interval_cached(
     merged: dict[str, pd.DataFrame] = {}
     n_added = 0
     redo: list[str] = []
+    cache_fallback = False
     if fresh and delta_start:
         delta = fetch_interval_batched(fresh, interval, period, min_bars=1, start=delta_start)
         if not delta:
+            cache_fallback = True
             log.warning("[%s] incremental download returned no bars (market closed or Yahoo issue) - using cache", interval)
         for t in fresh:
             old, new = usable[t], delta.get(t)
@@ -603,11 +670,27 @@ def fetch_interval_cached(
     full_at = now.isoformat() if (not usable) else str(meta.get("full_at") or now.isoformat())
     _save_cache(interval, period, trimmed, full_at)
 
+    elapsed_i = round(time.time() - t0, 1)
+    mode_lbl = "full" if force_full else ("delta" if delta_start else "cold")
+    fstat = _HEALTH["fetch"].setdefault(interval, {})
+    fstat.update({
+        "mode": mode_lbl,
+        "delta_start": delta_start or "",
+        "reused": len(merged),
+        "new_bars": n_added,
+        "new_tickers": n_new,
+        "stale_refetched": len(stale) + len(redo),
+        "missing": len(tickers) - len([t for t in tickers if t in trimmed and len(trimmed[t]) >= min_bars]),
+        "cache_fallback": cache_fallback,
+        "elapsed_s": elapsed_i,
+        "full_at": full_at[:16].replace("T", " "),
+    })
+
     log.info(
         "[%s] cache: %d reused (+%d new bars) | %d new tickers | %d stale/adjusted refetched | %s | %.1fs",
         interval, len(merged), n_added, n_new, len(stale) + len(redo),
         "FULL refresh" if force_full else (f"delta from {delta_start}" if delta_start else "cold start (no cache)"),
-        time.time() - t0,
+        elapsed_i,
     )
     return {t: df for t, df in trimmed.items() if t in set(tickers) and len(df) >= min_bars}
 
@@ -1157,14 +1240,16 @@ def write_bt_trade_files(bt_trades_all: dict[str, dict[str, list[list[Any]]]]) -
     return len(expected), total_bytes / (1024 * 1024)
 
 
-def write_bt_summary(backtest_map: dict[str, dict[str, list[Any]]]) -> float:
+def write_bt_summary(backtest_map: dict[str, dict[str, list[Any]]], health: dict[str, Any] | None = None) -> float:
     """Write compact backtest summary (all tickers x timeframes) used by the dashboard."""
     now_ist = datetime.now(timezone.utc).astimezone(IST)
-    doc = {
+    doc: dict[str, Any] = {
         "updated_ist": now_ist.strftime("%Y-%m-%d %H:%M"),
         "months": BACKTEST_MONTHS,
         "backtest": backtest_map,
     }
+    if health is not None:
+        doc["health"] = health
     raw = json.dumps(doc, separators=(",", ":"), ensure_ascii=False, sort_keys=True)
     BT_SUMMARY_FILE.write_text(raw, encoding="utf-8")
     return len(raw.encode("utf-8")) / 1024
@@ -1279,6 +1364,133 @@ def notify(results: list[dict[str, Any]]) -> None:
         return
     if send_telegram(f"📈 <b>Signal alerts ({ALERT_TIMEFRAME})</b>\n\n" + "\n\n".join(blocks)):
         state.update(sent_keys)
+        save_state(state)
+
+
+def finalize_health(
+    tickers: list[str],
+    tf_frames: dict[str, dict[str, pd.DataFrame]],
+    failed: list[str],
+    elapsed_s: float,
+) -> dict[str, Any]:
+    """Compute per-TF coverage, stale-ticker lists, and actionable error/warning records."""
+    now_utc = datetime.now(timezone.utc)
+    now_ist = now_utc.astimezone(IST)
+    market_open = _is_nse_market_open(now_ist)
+    total = len(tickers)
+
+    _HEALTH["elapsed_s"] = round(elapsed_s, 1)
+    _HEALTH["market_open"] = market_open
+    _HEALTH["checked_ist"] = now_ist.strftime("%Y-%m-%d %H:%M")
+    _HEALTH["run_mode"] = RUN_MODE
+
+    # Interval-level fetch issues
+    for iv, st in _HEALTH["fetch"].items():
+        cf = int(st.get("chunks_failed") or 0)
+        ct = int(st.get("chunks_total") or 0)
+        if cf > 0:
+            _add_issue(
+                "error",
+                f"FETCH_CHUNK_{iv.upper()}",
+                f"{iv}: {cf}/{ct} download chunk(s) failed",
+                "; ".join(st.get("error_samples") or ["Yahoo Finance returned empty/error after retries"]),
+                "Check GitHub Actions logs for Yahoo rate limits (429) or network errors; re-run with full_refresh=true or lower BATCH_SIZE (e.g. 25).",
+            )
+        if st.get("cache_fallback"):
+            sev = "error" if market_open else "info"
+            _add_issue(
+                sev,
+                f"CACHE_FALLBACK_{iv.upper()}",
+                f"{iv}: Yahoo returned 0 new bars — using cached history",
+                "Market is open yet Yahoo Finance returned empty bars." if market_open else "Expected outside NSE trading hours / holiday.",
+                "If market is open, check Yahoo Finance status or re-run workflow with full_refresh=true." if market_open else "No action needed on holidays/weekends.",
+            )
+
+    # Completely missing tickers
+    if failed:
+        ratio = len(failed) / max(1, total)
+        sev = "error" if ratio >= 0.10 else "warn"
+        _add_issue(
+            sev,
+            "MISSING_TICKERS",
+            f"{len(failed)}/{total} ticker(s) returned no usable data",
+            "Missing across all timeframes: " + ", ".join(failed[:12]) + ("…" if len(failed) > 12 else ""),
+            "Verify symbol on Yahoo Finance (delisted/renamed/SME?) or remove invalid symbols from universe.csv / build_universe.py.",
+            tickers=sorted(failed),
+        )
+
+    # Per-timeframe coverage & stale ticker detection
+    for tdef in TIMEFRAMES:
+        tf_id = tdef["id"]
+        frames = tf_frames.get(tf_id, {})
+        ok_n = len(frames)
+        if not frames:
+            _HEALTH["tf_stats"][tf_id] = {"ok": 0, "expected": total, "latest_bar": "", "stale_count": 0}
+            _add_issue(
+                "error",
+                f"TF_EMPTY_{tf_id}",
+                f"{tf_id}: No data available for any ticker",
+                "All tickers had fewer than the minimum required bars or failed to download.",
+                "Check fetch logs for this interval and re-run with FULL_REFRESH=1.",
+            )
+            continue
+
+        bar_counts: dict[str, int] = {}
+        ticker_bars: dict[str, str] = {}
+        for t, df in frames.items():
+            ts_str = _fmt_ts(df.index[-1], tf_id)
+            ticker_bars[t] = ts_str
+            bar_counts[ts_str] = bar_counts.get(ts_str, 0) + 1
+        cohort_bar = max(bar_counts.items(), key=lambda kv: kv[1])[0]
+        stale_tks = sorted([t for t, ts in ticker_bars.items() if ts < cohort_bar])
+        if tf_id == "1M":
+            stale_tks = [t for t in stale_tks if ticker_bars[t][:7] < cohort_bar[:7]]
+
+        _HEALTH["tf_stats"][tf_id] = {
+            "ok": ok_n,
+            "expected": total,
+            "latest_bar": cohort_bar,
+            "stale_count": len(stale_tks),
+            "stale_sample": stale_tks[:10],
+        }
+        if stale_tks and tf_id in {"30m", "1h", "2h", "4h", "1D"}:
+            sev = "warn" if len(stale_tks) < max(5, int(0.05 * total)) else "error"
+            _add_issue(
+                sev,
+                f"STALE_{tf_id}",
+                f"{tf_id}: {len(stale_tks)} ticker(s) lagging behind {cohort_bar}",
+                f"Sample lagging tickers: {', '.join(stale_tks[:10])}" + ("…" if len(stale_tks) > 10 else ""),
+                "Often caused by trading halt, illiquid session, or Yahoo lag. Re-run with full_refresh=true if persistent.",
+                tickers=stale_tks,
+            )
+
+    return dict(_HEALTH)
+
+
+def notify_health_errors(health: dict[str, Any]) -> None:
+    """Send a throttled Telegram ops alert when RUN_MODE hits critical fetch/data errors."""
+    errs = [i for i in health.get("issues", []) if i.get("severity") == "error"]
+    if not errs:
+        return
+    if not (TELEGRAM_TOKEN and TELEGRAM_CHAT_ID):
+        return
+    state = load_state()
+    now_ts = time.time()
+    fp = "|".join(sorted(i["code"] for i in errs))
+    state_key = f"__HEALTH_ERR__|{RUN_MODE}|{fp}"
+    last_sent = float(state.get(state_key, "0") or 0)
+    if (now_ts - last_sent) < ERROR_ALERT_COOLDOWN_MIN * 60:
+        log.info("Skipping duplicate health error Telegram alert (cooldown active)")
+        return
+    lines = [
+        f"⚠️ <b>Signal Data Health Alert ({html.escape(RUN_MODE.upper())})</b>",
+        f"Checked: {html.escape(str(health.get('checked_ist', '')))} IST | Elapsed: {health.get('elapsed_s', 0)}s",
+        "",
+    ]
+    for e in errs[:6]:
+        lines.append(f"• <b>{html.escape(e['title'])}</b>\n  {html.escape(e['detail'])}\n  <i>Fix: {html.escape(e['fix'])}</i>")
+    if send_telegram("\n".join(lines)):
+        state[state_key] = str(int(now_ts))
         save_state(state)
 
 
@@ -1723,6 +1935,109 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 10px;
   }
 
+  /* Health pill & banner */
+  .health-pill {
+    font-size: 11px; font-weight: 700; cursor: pointer;
+    padding: 4px 10px; border-radius: 99px;
+    border: 1px solid var(--border);
+    background: var(--surface); color: var(--text-dim);
+    display: inline-flex; align-items: center; gap: 6px;
+    transition: all .15s ease;
+  }
+  .health-pill:hover { border-color: var(--border-bright); }
+  .health-pill.ok { background: var(--buy-bg); color: var(--buy); border-color: var(--buy-bd); }
+  .health-pill.warn { background: var(--warn-bg); color: #fcd34d; border-color: rgba(245,158,11,.4); }
+  .health-pill.error { background: var(--sell-bg); color: #fda4af; border-color: var(--sell-bd); }
+  .health-strip {
+    display: none; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 8px 14px; border-radius: 9px; margin-bottom: 12px; font-size: 12px;
+  }
+  .health-strip.show { display: flex; }
+  .health-strip.warn { background: var(--warn-bg); border: 1px solid rgba(245,158,11,.38); color: #fde68a; }
+  .health-strip.error { background: var(--sell-bg); border: 1px solid var(--sell-bd); color: #fecdd3; }
+  .health-issue-card {
+    background: var(--bg); border: 1px solid var(--border);
+    border-left: 3px solid var(--warn); border-radius: 7px;
+    padding: 9px 11px; margin-bottom: 8px; font-size: 12px;
+  }
+  .health-issue-card.error { border-left-color: var(--sell); }
+  .health-issue-card.info { border-left-color: var(--accent); }
+  .health-issue-fix { color: var(--buy); font-size: 11.5px; margin-top: 4px; }
+
+  /* Insights & Breadth charts */
+  .insights-grid {
+    display: grid;
+    grid-template-columns: minmax(290px, 1.15fr) minmax(300px, 1fr);
+    gap: 10px; margin-bottom: 12px;
+  }
+  @media (max-width: 980px) { .insights-grid { grid-template-columns: 1fr; } }
+  .insight-card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 11px 13px;
+  }
+  .insight-title {
+    font-size: 11px; font-weight: 700; color: var(--text-dim);
+    text-transform: uppercase; letter-spacing: .45px; margin-bottom: 8px;
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .action-chips { display: flex; flex-wrap: wrap; gap: 7px; }
+  .action-chip {
+    background: var(--bg); border: 1px solid var(--border); color: var(--text);
+    border-radius: 8px; padding: 7px 10px; cursor: pointer;
+    display: inline-flex; flex-direction: column; align-items: flex-start; gap: 2px;
+    min-width: 112px; transition: all .15s ease; text-align: left;
+  }
+  .action-chip:hover { border-color: var(--border-bright); background: var(--surface-2); }
+  .action-chip.active { border-color: var(--accent); background: var(--accent-bg); }
+  .action-chip .c-lbl { font-size: 10.5px; color: var(--text-dim); font-weight: 600; }
+  .action-chip .c-val { font-size: 16px; font-weight: 800; font-family: var(--font-mono); line-height: 1.15; }
+  .action-chip .c-sub { font-size: 9.5px; color: var(--text-muted); }
+
+  /* Breadth stacked bar */
+  .breadth-row {
+    display: grid; grid-template-columns: 36px 1fr 78px; align-items: center;
+    gap: 8px; margin-bottom: 5px; cursor: pointer; padding: 2px 4px; border-radius: 5px;
+  }
+  .breadth-row:hover { background: var(--surface-2); }
+  .breadth-row.active { background: var(--accent-bg); }
+  .breadth-bar {
+    height: 10px; border-radius: 99px; overflow: hidden;
+    display: flex; background: var(--bg); border: 1px solid rgba(34,48,75,.5);
+  }
+  .breadth-seg-b { background: var(--buy); }
+  .breadth-seg-n { background: #334155; }
+  .breadth-seg-s { background: var(--sell); }
+
+  /* SVG chart box */
+  .chart-box {
+    background: var(--bg); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px; margin-bottom: 10px;
+  }
+  .chart-box svg { width: 100%; height: auto; display: block; }
+  .chart-head {
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 10.5px; color: var(--text-dim); margin-bottom: 4px;
+  }
+
+  /* Sector horizontal bars */
+  .sec-bars { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+  .sec-bar-pill {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 7px;
+    padding: 5px 9px; font-size: 11px; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 7px; transition: all .15s;
+  }
+  .sec-bar-pill:hover { border-color: var(--border-bright); }
+  .sec-bar-pill.active { border-color: var(--accent); background: var(--accent-bg); }
+  .jump-link {
+    background: none; border: 1px solid var(--border); color: var(--accent);
+    border-radius: 5px; padding: 1px 5px; font-size: 10px; font-weight: 600;
+    cursor: pointer; margin-left: 3px;
+  }
+  .jump-link:hover { background: var(--accent-bg); border-color: var(--accent); }
+  .stale-dot {
+    color: var(--warn); font-size: 11px; margin-left: 3px; cursor: help;
+  }
+
   footer {
     max-width: 1680px; margin: 0 auto; padding: 0 18px 24px;
     font-size: 11px; color: var(--text-muted);
@@ -1752,15 +2067,20 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
       <button data-page="universe">Universe <span class="tab-count" id="tab-uni-cnt">0</span></button>
       <button data-page="trades">Trade Journal <span class="tab-count" id="tab-open-cnt">0</span></button>
     </nav>
-    <div class="meta-pill" id="meta-pill"><span class="dot-live"></span><span id="meta-updated">Loading…</span></div>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <button type="button" class="health-pill ok" id="health-pill" title="Click for scan schedule, cache stats & error diagnostics">● Checking…</button>
+      <div class="meta-pill" id="meta-pill"><span class="dot-live"></span><span id="meta-updated">Loading…</span></div>
+    </div>
   </div>
 </header>
 
 <main class="container">
+  <div class="health-strip" id="health-strip"></div>
   <!-- ======================= PAGE 1: LIVE SCREENER ======================= -->
   <section id="page-screener" class="page active">
     <div id="sc-notice"></div>
     <div class="kpi-grid" id="sc-kpis"></div>
+    <div class="insights-grid" id="sc-insights"></div>
 
     <div class="toolbar">
       <input type="search" id="sc-search" class="search" placeholder="Search ticker, name, sector…">
@@ -1785,6 +2105,9 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
           <option value="S">SELL</option>
           <option value="NB">NEW BUY</option>
           <option value="NS">NEW SELL</option>
+          <option value="CONF4">Confluence ≥ 4/7 BUY</option>
+          <option value="QBUY">Quality BUY (Score≥65, Pass)</option>
+          <option value="EXITW">Exit Watch (Open + SELL/N)</option>
           <option value="N">NEUTRAL</option>
           <option value="TR">Active / Logged Trades</option>
         </select>
@@ -1816,8 +2139,10 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     <div id="bt-notice"></div>
     <div class="kpi-grid" id="bt-kpis"></div>
     <div class="tf-strip" id="bt-tf-strip"></div>
+    <div class="insight-card" id="bt-sector-chart" style="margin-bottom:12px;"></div>
 
     <div class="toolbar">
+      <button type="button" class="pill-btn" id="bt-edge-btn" title="Show only setups with Net P&L > 0, Win Rate >= 50%, PF >= 1.2, Trades >= 5">★ Profitable Edge Only</button>
       <label class="ctrl">Allocation / Signal (₹)
         <input type="number" id="bt-alloc" min="100" step="500" style="width:110px" class="mono">
       </label>
@@ -1866,6 +2191,7 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   <!-- ======================= PAGE 3: UNIVERSE ======================= -->
   <section id="page-universe" class="page">
     <div class="kpi-grid" id="uni-kpis"></div>
+    <div class="sec-bars" id="uni-sector-bars"></div>
 
     <div class="toolbar">
       <input type="search" id="uni-search" class="search" placeholder="Search ticker, company, sector…">
@@ -1927,7 +2253,9 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
       </label>
     </div>
 
+    <div id="tr-exit-watch"></div>
     <div class="kpi-grid" id="tr-kpis"></div>
+    <div id="tr-equity-chart"></div>
 
     <div class="analytics-grid">
       <div class="panel">
@@ -1993,6 +2321,18 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     <div class="modal-wide-body" id="bt-modal-body"></div>
   </div>
 </div>
+<div class="modal-backdrop" id="health-modal">
+  <div class="modal modal-wide" style="max-width:960px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+      <h3 style="margin:0;">System Health, Fetch Schedule &amp; Error Diagnostics</h3>
+      <div style="display:flex;gap:6px;">
+        <button type="button" class="btn btn-sm btn-primary" id="health-copy-btn">Copy Report</button>
+        <button type="button" class="btn btn-sm" id="health-modal-close">✕ Close</button>
+      </div>
+    </div>
+    <div class="modal-wide-body" id="health-modal-body"></div>
+  </div>
+</div>
 <datalist id="ticker-datalist"></datalist>
 
 <footer>
@@ -2040,7 +2380,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     btTradeUi: {},        // "TICKER|TF" -> { filter, sort, dir, size, page, expRows: Set }
     btModal: null,        // { ticker, tf } | null
     sc: { page: 1, sort: "sig", dir: "a" },
-    bt: { page: 1, tf: "BEST", sort: "net_desc" },
+    bt: { page: 1, tf: "BEST", sort: "net_desc", edgeOnly: false },
     uni: { page: 1, sort: "sc", dir: "d" },
   };
 
@@ -2298,9 +2638,289 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     `;
   }
 
+  // ---------------- Health & Diagnostics ----------------
+  function parseIstStr(s) {
+    if (!s) return null;
+    const m = String(s).match(/(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})/);
+    if (!m) return null;
+    return new Date(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:00+05:30`);
+  }
+  function nowIstParts() {
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Kolkata", weekday: "short",
+      year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", hour12: false,
+    }).formatToParts(new Date());
+    const map = {};
+    for (const p of parts) map[p.type] = p.value;
+    const mins = parseInt(map.hour, 10) * 60 + parseInt(map.minute, 10);
+    const isWknd = map.weekday === "Sat" || map.weekday === "Sun";
+    const isOpen = !isWknd && mins >= (9 * 60 + 15) && mins <= (15 * 60 + 45);
+    return { isWknd, isOpen, mins, label: isWknd ? "WEEKEND" : (isOpen ? "OPEN" : "CLOSED") };
+  }
+  function fmtAge(dt) {
+    if (!dt || isNaN(dt)) return "—";
+    const mins = Math.max(0, Math.round((Date.now() - dt.getTime()) / 60000));
+    if (mins < 60) return `${mins}m ago`;
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 48) return `${hrs}h ${mins % 60}m ago`;
+    return `${Math.floor(hrs / 24)}d ${hrs % 24}h ago`;
+  }
+  function nextScanHint() {
+    const p = nowIstParts();
+    if (p.isWknd) return "Mon 09:47 IST";
+    if (p.mins < 9 * 60 + 47) return "Today 09:47 IST";
+    if (p.mins <= 15 * 60 + 17) {
+      const slot = Math.floor((p.mins - (9 * 60 + 17)) / 30) * 30 + (9 * 60 + 47);
+      const next = slot <= p.mins ? slot + 30 : slot;
+      if (next > 15 * 60 + 17) return "Today 15:40 IST (close)";
+      const hh = String(Math.floor(next / 60)).padStart(2, "0");
+      const mm = String(next % 60).padStart(2, "0");
+      return `Today ${hh}:${mm} IST`;
+    }
+    if (p.mins < 15 * 60 + 40) return "Today 15:40 IST (close)";
+    if (p.mins < 16 * 60 + 30) return "Today 16:30 IST (backtest)";
+    return "Next weekday 09:47 IST";
+  }
+
+  function computeHealthReport() {
+    const srv = META.health || null;
+    const btSrv = META.bt_health || null;
+    const issues = [];
+    if (srv && Array.isArray(srv.issues)) for (const i of srv.issues) issues.push({ src: "scan", ...i });
+    if (btSrv && Array.isArray(btSrv.issues)) for (const i of btSrv.issues) {
+      if (!issues.some(x => x.code === i.code)) issues.push({ src: "backtest", ...i });
+    }
+    // Backwards-compatible fallback when older index.html lacks meta.health
+    if (!srv && META.failed && META.failed.length) {
+      issues.push({
+        src: "scan", severity: "warn", code: "MISSING_TICKERS",
+        title: `${META.failed.length} ticker(s) returned no data`,
+        detail: "Missing: " + META.failed.slice(0, 12).join(", "),
+        fix: "Verify symbol on Yahoo Finance or remove invalid ticker from universe.csv.",
+        tickers: META.failed,
+      });
+    }
+    const market = nowIstParts();
+    const scanDt = parseIstStr(META.updated_ist);
+    if (scanDt && market.isOpen) {
+      const ageMin = (Date.now() - scanDt.getTime()) / 60000;
+      if (ageMin > 55) {
+        issues.unshift({
+          src: "schedule", severity: "error", code: "SCAN_OVERDUE",
+          title: `Live scan is ${Math.round(ageMin)}m old during NSE market hours`,
+          detail: `Expected every 30 min (09:47–15:40 IST). Last scan: ${META.updated_ist} IST.`,
+          fix: "Open GitHub Actions → 30-Min Scan to check delayed/failed runs, or trigger it manually.",
+          tickers: [],
+        });
+      }
+    }
+    const btDt = parseIstStr(META.bt_updated);
+    if (BT_SUMMARY_STATE.status === "error") {
+      issues.push({
+        src: "backtest", severity: "error", code: "BT_SUMMARY_ERR",
+        title: "Could not load bt_summary.json",
+        detail: BT_SUMMARY_STATE.err || "Fetch failed",
+        fix: "Run the Backtest Scan workflow (RUN_MODE=backtest) or view via GitHub Pages / local HTTP server.",
+        tickers: [],
+      });
+    } else if (btDt && ((Date.now() - btDt.getTime()) / 3600000) > 72) {
+      issues.push({
+        src: "backtest", severity: "warn", code: "BT_STALE",
+        title: `Backtest snapshot is ${fmtAge(btDt)}`,
+        detail: `Last updated ${META.bt_updated} IST.`,
+        fix: "Check Backtest Scan workflow (runs daily 16:30 IST Mon–Fri).",
+        tickers: [],
+      });
+    }
+    const errCnt = issues.filter(i => i.severity === "error").length;
+    const warnCnt = issues.filter(i => i.severity === "warn").length;
+    const status = errCnt > 0 ? "error" : (warnCnt > 0 ? "warn" : "ok");
+    return { status, errCnt, warnCnt, issues, market, scanDt, btDt, srv, btSrv };
+  }
+
+  function renderHealthHeader() {
+    const h = computeHealthReport();
+    const pill = document.getElementById("health-pill");
+    pill.className = "health-pill " + h.status;
+    pill.textContent = h.status === "error"
+      ? `✖ ${h.errCnt} Error${h.errCnt === 1 ? "" : "s"}${h.warnCnt ? " · " + h.warnCnt + " Warn" : ""}`
+      : (h.status === "warn" ? `▲ ${h.warnCnt} Warning${h.warnCnt === 1 ? "" : "s"}` : "● Data Healthy");
+
+    const strip = document.getElementById("health-strip");
+    if (h.status === "ok") {
+      strip.className = "health-strip";
+      strip.innerHTML = "";
+    } else {
+      const top = h.issues.find(i => i.severity === "error") || h.issues.find(i => i.severity === "warn");
+      strip.className = "health-strip show " + h.status;
+      strip.innerHTML = `<span><b>${esc(top.title)}</b> — ${esc(top.fix)}</span><button type="button" class="btn btn-sm" id="health-open-from-strip">View Diagnostics (${h.issues.length})</button>`;
+      const b = document.getElementById("health-open-from-strip");
+      if (b) b.addEventListener("click", openHealthModal);
+    }
+  }
+
+  function openHealthModal() {
+    const h = computeHealthReport();
+    const fetchObj = (h.srv && h.srv.fetch) || {};
+    const tfStats = (h.srv && h.srv.tf_stats) || {};
+    const fetchRows = Object.keys(fetchObj).map(iv => {
+      const f = fetchObj[iv];
+      return `<tr>
+        <td class="left"><b>${esc(iv)}</b></td>
+        <td>${esc(f.mode || "—")}</td>
+        <td class="mono">${f.reused ?? "—"}</td>
+        <td class="mono pos">+${f.new_bars ?? 0}</td>
+        <td class="mono">${f.stale_refetched ?? 0}</td>
+        <td class="mono ${(f.chunks_failed || 0) > 0 ? "neg" : "dim"}">${f.chunks_failed ?? 0}/${f.chunks_total ?? 0}</td>
+        <td class="mono dim">${f.elapsed_s != null ? f.elapsed_s + "s" : "—"}</td>
+        <td class="left muted mono">${esc(f.delta_start || f.full_at || "—")}</td>
+      </tr>`;
+    }).join("");
+
+    const tfRows = TFS.map(tdef => {
+      const st = tfStats[tdef.id];
+      let ok = st ? st.ok : 0, exp = st ? st.expected : (META.total_universe || (D.universe || []).length), bar = st ? st.latest_bar : "", staleN = st ? st.stale_count : 0;
+      if (!st) {
+        const present = (D.screener || []).filter(r => r.tf && r.tf[tdef.id]);
+        ok = present.length;
+        bar = present.length ? (present[0].tf[tdef.id].ts || "") : "";
+      }
+      const ratio = exp > 0 ? Math.min(100, (ok / exp) * 100) : 0;
+      return `<tr>
+        <td class="left"><b>${esc(tdef.label)}</b></td>
+        <td class="mono">${ok} / ${exp}<span class="bar-bg"><span class="bar-fill" style="width:${ratio}%;background:${ratio >= 95 ? "var(--buy)" : ratio >= 80 ? "var(--warn)" : "var(--sell)"};"></span></span></td>
+        <td class="mono muted">${esc(bar || "—")}</td>
+        <td class="mono ${staleN > 0 ? "warn" : "dim"}">${staleN}</td>
+      </tr>`;
+    }).join("");
+
+    const issuesHtml = h.issues.length
+      ? h.issues.map(i => `<div class="health-issue-card ${esc(i.severity)}">
+          <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <b>${i.severity === "error" ? "✖ " : i.severity === "warn" ? "▲ " : "ℹ "}${esc(i.title)}</b>
+            <span class="muted" style="font-size:10px;text-transform:uppercase;">${esc(i.src)} · ${esc(i.code)}</span>
+          </div>
+          <div class="dim" style="margin-top:2px;">${esc(i.detail)}</div>
+          ${i.tickers && i.tickers.length ? `<div class="muted mono" style="font-size:10.5px;margin-top:3px;">Tickers: ${esc(i.tickers.slice(0, 20).join(", "))}${i.tickers.length > 20 ? "…" : ""}</div>` : ""}
+          <div class="health-issue-fix">→ Fix: ${esc(i.fix)}</div>
+        </div>`).join("")
+      : `<div class="muted" style="padding:10px 0;">All intervals, caches, and tickers look healthy.</div>`;
+
+    document.getElementById("health-modal-body").innerHTML = `
+      <div class="kpi-grid" style="margin-bottom:12px;">
+        <div class="kpi"><div class="kpi-label">NSE Market</div><div class="kpi-val ${h.market.isOpen ? "pos" : "dim"}" style="font-size:16px;">${h.market.label}</div><div class="kpi-sub">Mon–Fri 09:15–15:30 IST</div></div>
+        <div class="kpi"><div class="kpi-label">Last Scan</div><div class="kpi-val" style="font-size:15px;">${esc(META.updated_ist || "—")}</div><div class="kpi-sub">${fmtAge(h.scanDt)} · ${h.srv ? h.srv.elapsed_s + "s run" : "IST"}</div></div>
+        <div class="kpi"><div class="kpi-label">Next Expected Scan</div><div class="kpi-val" style="font-size:14px;color:var(--accent);">${esc(nextScanHint())}</div><div class="kpi-sub">30-Min Scan (09:47–15:40 IST)</div></div>
+        <div class="kpi"><div class="kpi-label">Last Backtest</div><div class="kpi-val" style="font-size:15px;">${esc(META.bt_updated || "—")}</div><div class="kpi-sub">${fmtAge(h.btDt)} · Daily 16:30 IST</div></div>
+      </div>
+      <div style="font-size:12px;font-weight:700;margin:8px 0 6px;">Issues &amp; Recommended Fixes (${h.issues.length})</div>
+      ${issuesHtml}
+      ${fetchRows ? `<div style="font-size:12px;font-weight:700;margin:12px 0 6px;">Native Interval Fetch &amp; Cache Telemetry</div>
+        <div class="table-wrap"><table class="ind-grid-table"><thead><tr><th class="left">Interval</th><th>Mode</th><th>Reused</th><th>New Bars</th><th>Refetched</th><th>Failed Chunks</th><th>Time</th><th class="left">Delta / Seed</th></tr></thead><tbody>${fetchRows}</tbody></table></div>` : ""}
+      <div style="font-size:12px;font-weight:700;margin:12px 0 6px;">Per-Timeframe Coverage</div>
+      <div class="table-wrap"><table class="ind-grid-table"><thead><tr><th class="left">TF</th><th>Tickers Loaded</th><th>Cohort Latest Bar</th><th>Lagging</th></tr></thead><tbody>${tfRows}</tbody></table></div>
+    `;
+    document.getElementById("health-modal").classList.add("open");
+  }
+
+  function buildEquitySvg(points, startVal, height = 110) {
+    if (!points || points.length < 2) return "";
+    const w = 720, h = height, pad = 8;
+    const vals = points.map(p => p.eq);
+    let minV = Math.min(startVal, ...vals), maxV = Math.max(startVal, ...vals);
+    if (maxV === minV) { maxV += 1; minV -= 1; }
+    const x = i => pad + (i / (points.length - 1)) * (w - pad * 2);
+    const y = v => pad + (1 - (v - minV) / (maxV - minV)) * (h - pad * 2);
+    const linePts = points.map((p, i) => `${x(i).toFixed(1)},${y(p.eq).toFixed(1)}`).join(" ");
+    const baseY = y(startVal).toFixed(1);
+    const lastEq = points[points.length - 1].eq;
+    const strokeCol = lastEq >= startVal ? "#10b981" : "#f43f5e";
+    const fillCol = lastEq >= startVal ? "rgba(16,185,129,0.16)" : "rgba(244,63,94,0.16)";
+    const areaPts = `${x(0).toFixed(1)},${baseY} ${linePts} ${x(points.length - 1).toFixed(1)},${baseY}`;
+    const circles = points.length <= 60 ? points.map((p, i) => `<circle cx="${x(i).toFixed(1)}" cy="${y(p.eq).toFixed(1)}" r="2.3" fill="${strokeCol}"><title>${esc(p.label)}: ${inr(p.eq)}</title></circle>`).join("") : "";
+    return `<div class="chart-box">
+      <div class="chart-head"><span>Equity Curve (start ${inr(startVal)})</span><span class="mono">Low ${inr(minV)} · High ${inr(maxV)} · End <b class="${clsPnL(lastEq - startVal)}">${inr(lastEq)}</b></span></div>
+      <svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
+        <line x1="${pad}" y1="${baseY}" x2="${w - pad}" y2="${baseY}" stroke="#475569" stroke-dasharray="4 4" stroke-width="1"/>
+        <polygon points="${areaPts}" fill="${fillCol}"/>
+        <polyline points="${linePts}" fill="none" stroke="${strokeCol}" stroke-width="2"/>
+        ${circles}
+      </svg>
+    </div>`;
+  }
+
+  function buyConfluenceCount(r) {
+    let n = 0;
+    for (const id of TF_IDS) { if (r.tf && r.tf[id] && r.tf[id].s === "B") n++; }
+    return n;
+  }
+  function isExitWatchTicker(r) {
+    return state.trades.some(tr => {
+      if (tr.ticker !== r.t || tr.isExited) return false;
+      const tf = r.tf && r.tf[tr.tf || "1D"];
+      if (!tf) return false;
+      return tr.side === "SELL" ? tf.s === "B" : (tf.s === "S" || tf.s === "N");
+    });
+  }
+  function renderScreenerInsights() {
+    const fTf = state.prefs.focusTf;
+    const all = D.screener || [];
+    const curSig = document.getElementById("sc-sig").value;
+    let newB = 0, newS = 0, conf4 = 0, qBuy = 0, exitW = 0;
+    for (const r of all) {
+      const t = r.tf && r.tf[fTf];
+      if (t && t.ns === "B") newB++;
+      if (t && t.ns === "S") newS++;
+      if (buyConfluenceCount(r) >= 4) conf4++;
+      if (t && t.s === "B" && (r.sc ?? 0) >= 65 && r.g) qBuy++;
+      if (isExitWatchTicker(r)) exitW++;
+    }
+    const chip = (val, lbl, count, cls, sub) => `<button type="button" class="action-chip ${curSig === val ? "active" : ""}" data-sc-chip="${val}">
+      <span class="c-lbl">${lbl}</span>
+      <span class="c-val ${cls}">${count}</span>
+      <span class="c-sub">${sub}</span>
+    </button>`;
+
+    const breadthRows = TFS.map(tdef => {
+      let b = 0, s = 0, n = 0;
+      for (const r of all) {
+        const tf = r.tf && r.tf[tdef.id];
+        if (!tf) continue;
+        if (tf.s === "B") b++; else if (tf.s === "S") s++; else n++;
+      }
+      const tot = b + s + n || 1;
+      const bp = (b / tot) * 100, np = (n / tot) * 100, sp = (s / tot) * 100;
+      return `<div class="breadth-row ${fTf === tdef.id ? "active" : ""}" data-sc-breadth="${tdef.id}" title="${tdef.label}: ${b} BUY (${bp.toFixed(0)}%) · ${n} NEUTRAL · ${s} SELL (${sp.toFixed(0)}%) — click to focus">
+        <b class="mono" style="font-size:11px;">${tdef.label}</b>
+        <div class="breadth-bar"><div class="breadth-seg-b" style="width:${bp}%"></div><div class="breadth-seg-n" style="width:${np}%"></div><div class="breadth-seg-s" style="width:${sp}%"></div></div>
+        <span class="mono" style="font-size:10.5px;text-align:right;"><span class="pos">${b}</span>/<span class="neg">${s}</span></span>
+      </div>`;
+    }).join("");
+
+    document.getElementById("sc-insights").innerHTML = `
+      <div class="insight-card">
+        <div class="insight-title"><span>Quick Action Filters (${esc(fTf)})</span><span class="muted" style="font-weight:400;text-transform:none;">Click any card to filter</span></div>
+        <div class="action-chips">
+          ${chip("NB", "Fresh BUY", newB, "pos", "New transition")}
+          ${chip("CONF4", "Confluence ≥4/7", conf4, "pos", "Multi-TF aligned")}
+          ${chip("QBUY", "Quality BUY", qBuy, "pos", "Fund≥65 & Gate")}
+          ${chip("EXITW", "Exit Watch", exitW, exitW ? "warn" : "dim", "Open trade alert")}
+          ${chip("NS", "Fresh SELL", newS, "neg", "New breakdown")}
+        </div>
+      </div>
+      <div class="insight-card">
+        <div class="insight-title"><span>Market Breadth by Timeframe</span><span class="muted" style="font-weight:400;text-transform:none;"><span class="pos">BUY</span> / <span class="neg">SELL</span> · click to focus</span></div>
+        ${breadthRows}
+      </div>
+    `;
+  }
+
   function renderScreener() {
+    renderHealthHeader();
     renderScreenerNotice();
     renderScreenerKpis();
+    renderScreenerInsights();
 
     const q = document.getElementById("sc-search").value.trim().toUpperCase();
     const sec = document.getElementById("sc-sector").value;
@@ -2317,6 +2937,9 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
       if (sigF) {
         const tf = r.tf && r.tf[fTf];
         if (sigF === "TR") return tradesForTicker(r.t).length > 0;
+        if (sigF === "CONF4") return buyConfluenceCount(r) >= 4;
+        if (sigF === "EXITW") return isExitWatchTicker(r);
+        if (sigF === "QBUY") return !!(tf && tf.s === "B" && (r.sc ?? 0) >= 65 && r.g);
         if (!tf) return false;
         if (sigF === "B" && tf.s !== "B") return false;
         if (sigF === "S" && tf.s !== "S") return false;
@@ -2459,7 +3082,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
       : `<span class="muted">—</span>`;
     const tip = `Best timeframe (6M backtest): ${lbl} | Net ${pct(b.net, 1)} | ${b.n} trades | Win ${b.wr.toFixed(0)}% | Max DD ${b.dd}%`
       + (t ? ` | Now: ${sigText(t.s)} (B:${t.bs} S:${t.ss}) @ ${t.ts || ""}` : "");
-    return `<td class="grp-l" title="${esc(tip)}">
+    return `<td class="grp-l" style="cursor:pointer;" data-jump-bt="${esc(r.t)}|${esc(b.id)}" title="${esc(tip + " — click to open in Backtest")}">
       <div><span class="best-tf">${esc(lbl)}</span>${sig}</div>
       <div class="best-sub ${clsPnL(b.net)}">${pct(b.net, 1)} · ${b.wr.toFixed(0)}% W</div>
     </td>`;
@@ -2501,11 +3124,16 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
 
   function tickerMetaCell(r, isExp) {
     const capPill = r.cap && r.cap !== "UNCLASSIFIED" ? `<span class="cap-pill cap-${esc(r.cap)}">${esc(r.cap[0])}</span>` : "";
+    const d1Bar = r.tf && r.tf["1D"] ? r.tf["1D"].ts : "";
+    const cohort1d = (META.health && META.health.tf_stats && META.health.tf_stats["1D"]) ? META.health.tf_stats["1D"].latest_bar : "";
+    const staleIcon = (d1Bar && cohort1d && d1Bar < cohort1d) ? `<span class="stale-dot" title="Stale data: latest 1D bar ${esc(d1Bar)} lags cohort ${esc(cohort1d)}">⚠</span>` : "";
+    const conf = buyConfluenceCount(r);
+    const confPill = conf >= 4 ? `<span class="muted" style="font-size:9.5px;margin-left:3px;" title="${conf}/7 timeframes aligned BUY"><b class="pos">${conf}/7</b></span>` : "";
     return `<td class="left sticky-col">
       <div class="tk-wrap">
         <button class="exp-btn" data-exp-sc="${esc(r.t)}" title="Expand indicators & trade controls">${isExp ? "▾" : "▸"}</button>
         <div>
-          <div class="tk-name">${esc(r.t)} ${capPill}</div>
+          <div class="tk-name">${esc(r.t)} ${capPill}${staleIcon}${confPill}</div>
           <div class="tk-sub" title="${esc((r.n || "") + (r.sec ? " · " + r.sec : ""))}">${esc(r.sec || r.n || "")}</div>
         </div>
       </div>
@@ -2800,6 +3428,30 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
         if (m[tfFilter]) rows.push(btRowFromArr(t, tfFilter, m[tfFilter], bestTf, bestNet));
       }
     }
+    if (state.bt.edgeOnly) {
+      rows = rows.filter(r => r.n >= 5 && r.netPct > 0 && r.wr >= 50 && (r.pf === Infinity || (r.pf ?? 0) >= 1.2));
+    }
+    const edgeBtn = document.getElementById("bt-edge-btn");
+    if (edgeBtn) edgeBtn.classList.toggle("active", !!state.bt.edgeOnly);
+
+    // Sector edge chart across displayed rows
+    const secMap = new Map();
+    for (const r of rows) {
+      const k = r.sec || "Other";
+      if (!secMap.has(k)) secMap.set(k, { sec: k, pnl: 0, n: 0 });
+      const s = secMap.get(k); s.pnl += r.netInr; s.n++;
+    }
+    const secArr = [...secMap.values()].sort((a, b) => b.pnl - a.pnl);
+    const secShow = secArr.length > 10 ? [...secArr.slice(0, 5), ...secArr.slice(-5)] : secArr;
+    const secMax = Math.max(1, ...secShow.map(s => Math.abs(s.pnl)));
+    document.getElementById("bt-sector-chart").innerHTML = secShow.length
+      ? `<div class="insight-title"><span>Sector Net P&amp;L (${esc(tfFilter)} · ${secArr.length} sectors)</span><span class="muted" style="font-weight:400;text-transform:none;">Top / Bottom sectors · click to filter</span></div>
+         <div class="sec-bars" style="margin:0;">${secShow.map(s => `<button type="button" class="sec-bar-pill ${sec === s.sec ? "active" : ""}" data-bt-sec="${esc(s.sec)}">
+           <span>${esc(s.sec)}</span>
+           <span class="bar-bg" style="width:44px;margin:0;"><span class="bar-fill" style="width:${Math.round(Math.abs(s.pnl)/secMax*100)}%;background:${s.pnl >= 0 ? "var(--buy)" : "var(--sell)"};"></span></span>
+           <b class="mono ${clsPnL(s.pnl)}">${inr(s.pnl, true)}</b>
+         </button>`).join("")}</div>`
+      : "";
 
     // Aggregate KPIs across displayed rows
     let aggN = 0, aggW = 0, aggGp = 0, aggGl = 0, aggNetPct = 0, maxDd = 0, sumDd = 0;
@@ -2862,7 +3514,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
       let html = `<tr class="data-row">
         <td class="left"><div class="tk-wrap">
           <button class="exp-btn" data-exp-bt="${esc(key)}" title="Compare all 7 timeframes">${isExp ? "▾" : "▸"}</button>
-          <div><div class="tk-name">${esc(r.ticker)}</div><div class="tk-sub">${esc(r.name)}</div></div>
+          <div><div class="tk-name">${esc(r.ticker)}<button type="button" class="jump-link" data-jump-sc="${esc(r.ticker)}" title="Open live multi-TF signal on Page 1">Live ↗</button></div><div class="tk-sub">${esc(r.name)}</div></div>
         </div></td>
         <td class="left dim">${esc(r.sec || "—")}</td>
         <td>${r.cap ? `<span class="cap-pill cap-${esc(r.cap)}">${esc(r.cap)}</span>` : "—"}</td>
@@ -3187,6 +3839,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
         <div class="bt-mini-kpi"><div class="l">Capital Rotated</div><div class="v dim">${inr(totCap)}</div></div>
         <div class="bt-mini-kpi"><div class="l">Net P&amp;L</div><div class="v ${clsPnL(totPnl)}">${inr(totPnl, true)} <span style="font-size:10.5px;">(${pct((totPnl / state.alloc) * 100, 1)})</span></div></div>
       </div>
+      ${buildEquitySvg([{ eq: state.alloc, label: "Start" }, ...enriched.map(t => ({ eq: t.cumEq, label: `#${t.idx} ${t.outTs}` }))], state.alloc, inModal ? 120 : 96)}
       <div class="table-wrap" style="max-height:${inModal ? "62vh" : "520px"};overflow:auto;"><table class="ind-grid-table">${head}<tbody>${body || `<tr><td colspan="16" class="muted" style="padding:16px;">No trades match filter.</td></tr>`}</tbody></table></div>
       <div class="pager" style="margin-top:8px;">
         <span>Showing <b class="mono">${filtered.length ? (ui.page - 1) * size + 1 : 0}–${Math.min(filtered.length, ui.page * size)}</b> of <b class="mono">${filtered.length}</b></span>
@@ -3223,6 +3876,19 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     const cap = document.getElementById("uni-cap").value;
     const gate = document.getElementById("uni-gate").value;
     const size = parseInt(document.getElementById("uni-size").value, 10) || 50;
+
+    // Sector distribution clickable pills
+    const uSecMap = new Map();
+    for (const u of all) { uSecMap.set(u.sec, (uSecMap.get(u.sec) || 0) + 1); }
+    const uSecs = [...uSecMap.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12);
+    const uMax = uSecs.length ? uSecs[0][1] : 1;
+    document.getElementById("uni-sector-bars").innerHTML = uSecs.map(([sName, cnt]) =>
+      `<button type="button" class="sec-bar-pill ${sec === sName ? "active" : ""}" data-uni-sec="${esc(sName)}">
+        <span>${esc(sName)}</span>
+        <span class="bar-bg" style="width:36px;margin:0;"><span class="bar-fill" style="width:${Math.round(cnt/uMax*100)}%;background:var(--accent);"></span></span>
+        <b class="mono">${cnt}</b>
+      </button>`
+    ).join("");
 
     let rows = all.filter(u => {
       if (q && !(u.t.toUpperCase().includes(q) || (u.n || "").toUpperCase().includes(q) || (u.sec || "").toUpperCase().includes(q))) return false;
@@ -3276,7 +3942,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
         `(${u.mu ?? 0}/6 metrics)`,
       ].join(" · ");
       return `<tr class="data-row">
-        <td class="left"><b>${esc(u.t)}</b></td>
+        <td class="left"><b>${esc(u.t)}</b><button type="button" class="jump-link" data-jump-sc="${esc(u.t)}" title="Open in Live Screener">Live</button><button type="button" class="jump-link" data-jump-bt="${esc(u.t)}|BEST" title="Open in Backtest">BT</button></td>
         <td class="left dim" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;" title="${esc(u.n)}">${esc(u.n)}</td>
         <td class="right mono">${num(cp)}</td>
         <td class="left dim">${esc(u.sec)}</td>
@@ -3332,6 +3998,19 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     const tfF = document.getElementById("tr-tf").value;
 
     const ps = portfolioStats(state.trades);
+    const exitAlerts = state.trades.filter(tr => {
+      if (tr.isExited) return false;
+      const r = LIVE_MAP.get(tr.ticker);
+      const tf = r && r.tf && r.tf[tr.tf || "1D"];
+      return tf && (tr.side === "SELL" ? tf.s === "B" : (tf.s === "S" || tf.s === "N"));
+    });
+    document.getElementById("tr-exit-watch").innerHTML = exitAlerts.length
+      ? `<div class="notice"><span><b>Exit Watch (${exitAlerts.length} open trade${exitAlerts.length === 1 ? "" : "s"}):</b> Signal shifted on ${exitAlerts.map(t => `<b>${esc(t.ticker)} (${esc(t.tf)})</b>`).join(", ")} — review live indicators before holding.</span><button type="button" class="btn btn-sm" data-sc-chip-jump="EXITW">Review on Screener ↗</button></div>`
+      : "";
+    const closedChrono = state.trades.filter(t => t.isExited).sort((a, b) => String(a.exitDate || a.updatedAt).localeCompare(String(b.exitDate || b.updatedAt)));
+    let runEq = 0;
+    const eqPts = closedChrono.length ? [{ eq: 0, label: "Start" }, ...closedChrono.map(t => { runEq += calcTrade(t).net; return { eq: runEq, label: `${t.ticker} (${t.exitDate || ""})` }; })] : [];
+    document.getElementById("tr-equity-chart").innerHTML = eqPts.length >= 2 ? buildEquitySvg(eqPts, 0, 100) : "";
     document.getElementById("tr-kpis").innerHTML = `
       <div class="kpi"><div class="kpi-label">Total Trades</div><div class="kpi-val">${ps.total}</div><div class="kpi-sub">${ps.closedCount} closed · ${ps.openCount} open</div></div>
       <div class="kpi"><div class="kpi-label">Overall Net P&amp;L</div><div class="kpi-val ${clsPnL(ps.overall)}">${inr(ps.overall, true)}</div><div class="kpi-sub">After ${inr(ps.totalCharges)} charges</div></div>
@@ -3575,8 +4254,92 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     }
   });
 
+  document.getElementById("health-pill").addEventListener("click", openHealthModal);
+  document.getElementById("health-modal-close").addEventListener("click", () => document.getElementById("health-modal").classList.remove("open"));
+  document.getElementById("health-modal").addEventListener("click", e => { if (e.target.id === "health-modal") document.getElementById("health-modal").classList.remove("open"); });
+  document.getElementById("health-copy-btn").addEventListener("click", () => {
+    const h = computeHealthReport();
+    const lines = [
+      `Signal Diagnostics Report (${h.status.toUpperCase()})`,
+      `Last scan: ${META.updated_ist || "N/A"} IST | Market: ${h.market.label} | Backtest: ${META.bt_updated || "N/A"} IST`,
+      ...h.issues.map(i => `- [${i.severity.toUpperCase()}] ${i.title}: ${i.detail} | Fix: ${i.fix}`),
+    ];
+    if (navigator.clipboard) navigator.clipboard.writeText(lines.join("\n")).then(() => alert("Diagnostic report copied to clipboard."));
+    else prompt("Copy diagnostic report:", lines.join(" | "));
+  });
+  document.getElementById("bt-edge-btn").addEventListener("click", () => {
+    state.bt.edgeOnly = !state.bt.edgeOnly;
+    state.bt.page = 1;
+    renderBacktest();
+  });
+
   // Delegated click & change handlers
   document.addEventListener("click", e => {
+    const scChip = e.target.closest("[data-sc-chip]");
+    if (scChip) {
+      const val = scChip.dataset.scChip;
+      const sel = document.getElementById("sc-sig");
+      sel.value = (sel.value === val) ? "" : val;
+      state.sc.page = 1;
+      renderScreener();
+      return;
+    }
+    const scChipJump = e.target.closest("[data-sc-chip-jump]");
+    if (scChipJump) {
+      document.getElementById("sc-sig").value = scChipJump.dataset.scChipJump;
+      state.sc.page = 1;
+      switchPage("screener");
+      return;
+    }
+    const scBr = e.target.closest("[data-sc-breadth]");
+    if (scBr) {
+      const tf = scBr.dataset.scBreadth;
+      state.prefs.focusTf = tf; savePrefs();
+      document.getElementById("sc-tf").value = tf;
+      state.sc.page = 1;
+      renderScreener();
+      return;
+    }
+    const jumpBt = e.target.closest("[data-jump-bt]");
+    if (jumpBt) {
+      const [tk, tf] = jumpBt.dataset.jumpBt.split("|");
+      document.getElementById("bt-search").value = tk;
+      document.getElementById("bt-sector").value = "";
+      document.getElementById("bt-cap").value = "";
+      state.bt.edgeOnly = false;
+      state.bt.tf = tf || "BEST";
+      document.getElementById("bt-tf").value = state.bt.tf;
+      state.bt.page = 1;
+      switchPage("backtest");
+      return;
+    }
+    const jumpSc = e.target.closest("[data-jump-sc]");
+    if (jumpSc) {
+      document.getElementById("sc-search").value = jumpSc.dataset.jumpSc;
+      document.getElementById("sc-sig").value = "";
+      document.getElementById("sc-sector").value = "";
+      document.getElementById("sc-cap").value = "";
+      state.sc.page = 1;
+      state.expandedSc.add(jumpSc.dataset.jumpSc);
+      switchPage("screener");
+      return;
+    }
+    const btSec = e.target.closest("[data-bt-sec]");
+    if (btSec) {
+      const el = document.getElementById("bt-sector");
+      el.value = (el.value === btSec.dataset.btSec) ? "" : btSec.dataset.btSec;
+      state.bt.page = 1;
+      renderBacktest();
+      return;
+    }
+    const uniSec = e.target.closest("[data-uni-sec]");
+    if (uniSec) {
+      const el = document.getElementById("uni-sector");
+      el.value = (el.value === uniSec.dataset.uniSec) ? "" : uniSec.dataset.uniSec;
+      state.uni.page = 1;
+      renderUniverse();
+      return;
+    }
     const pgBtn = e.target.closest("[data-pg]");
     if (pgBtn && !pgBtn.disabled) {
       const k = pgBtn.dataset.pg, v = parseInt(pgBtn.dataset.val, 10);
@@ -3820,18 +4583,22 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
       .then(j => {
         D.backtest = (j && j.backtest) || {};
         META.bt_updated = (j && j.updated_ist) || "";
+        META.bt_health = (j && j.health) || null;
         BT_SUMMARY_STATE.status = "ok";
+        renderHealthHeader();
         renderActivePage();
       })
       .catch(err => {
         BT_SUMMARY_STATE.status = "error";
         BT_SUMMARY_STATE.err = err.message || String(err);
+        renderHealthHeader();
         renderActivePage();
       });
   }
 
   // Boot
   initSelectors();
+  renderHealthHeader();
   loadBtSummary();
   const initialHash = (location.hash || "").replace("#", "");
   switchPage(["screener","backtest","universe","trades"].includes(initialHash) ? initialHash : "screener");
@@ -3965,6 +4732,7 @@ def build_payload(
 
 def main() -> None:
     t0 = time.time()
+    _reset_health()
     universe_rows, universe_lookup = load_universe()
     tickers = read_tickers()
     log.info(
@@ -4017,18 +4785,21 @@ def main() -> None:
     failed = [t for t in tickers if t not in any_data]
 
     payload, alert_results, bt_trades_all = build_payload(tickers, universe_rows, universe_lookup, tf_frames, failed)
+    health = finalize_health(tickers, tf_frames, payload["meta"]["failed"], time.time() - t0)
+    payload["meta"]["health"] = health
+    notify_health_errors(health)
 
     # ---- backtest outputs (RUN_MODE=backtest | full)
     if DO_BACKTEST:
-        kb = write_bt_summary(payload["backtest"])
+        kb = write_bt_summary(payload["backtest"], health=health)
         log.info("Wrote %s (%.1f KB, %d tickers)", BT_SUMMARY_FILE, kb, len(payload["backtest"]))
         if not EMBED_BT_TRADES:
             n_files, mb = write_bt_trade_files(bt_trades_all)
             log.info("Wrote %d per-ticker backtest trade files to %s (%.2f MB total)", n_files, BT_TRADES_DIR, mb)
 
-    # ---- backtest-only run: no Telegram, no dashboard rewrite
+    # ---- backtest-only run: no Telegram signal spam, no dashboard rewrite
     if RUN_MODE == "backtest":
-        log.info("Backtest run finished in %.1fs", time.time() - t0)
+        log.info("Backtest run finished in %.1fs | health=%s (%d issues)", time.time() - t0, health["status"], len(health["issues"]))
         return
 
     # ---- scan outputs (RUN_MODE=scan | full)
