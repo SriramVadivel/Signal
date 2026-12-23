@@ -3,9 +3,10 @@ name: 30-Min Scan
 on:
   schedule:
     # NSE India trading window 09:15-15:30 IST (03:45-10:00 UTC), Mon-Fri.
-    # First run 09:45 IST (+30 min after open), then every 30 min, last run at 15:30 IST (close).
-    - cron: "15,45 4-9 * * 1-5"   # 09:45 -> 15:15 IST
-    - cron: "0 10 * * 1-5"        # 15:30 IST (market close)
+    # First run 09:47 IST (+2 min Yahoo bar-publish buffer), every 30 min, close run at 15:40 IST
+    # (strictly after NSE close 15:30 IST and drop_open_bar's 15:35 IST cutoff so final 1D bar closes cleanly).
+    - cron: "17,47 4-9 * * 1-5"   # 09:47 -> 15:17 IST
+    - cron: "10 10 * * 1-5"       # 15:40 IST (market close + finalized 1D bar)
   workflow_dispatch:
     inputs:
       full_refresh:
@@ -76,7 +77,7 @@ jobs:
           done
           [ "$pushed" = "1" ] || { echo "Push failed after 3 attempts"; exit 1; }
 
-      # Keep the cache list small: delete all but the 2 newest price-data caches (the new one is saved after this step).
+      # Keep the 3 newest caches so scan_30min and Backtest_Scan never prune each other's seed cache.
       - name: Prune old price-data caches
         if: success()
         continue-on-error: true
@@ -84,5 +85,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh cache list --key ohlcv- --sort created_at --order desc --limit 100 --json id --jq '.[2:][].id' \
+          gh cache list --key ohlcv- --sort created_at --order desc --limit 100 --json id --jq '.[3:][].id' \
             | xargs -r -n1 gh cache delete

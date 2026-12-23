@@ -40,6 +40,8 @@ jobs:
       - name: Run backtest (bt_summary.json + bt_trades/, no Telegram, no index.html)
         env:
           RUN_MODE: backtest
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           # Daily clean baseline: re-download everything once a day after the close (picks up any
           # split/bonus adjustments), then re-seed the cache for tomorrow's 30-minute scans.
           FULL_REFRESH: "1"
@@ -73,5 +75,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh cache list --key ohlcv- --sort created_at --order desc --limit 100 --json id --jq '.[2:][].id' \
+          gh cache list --key ohlcv- --sort created_at --order desc --limit 100 --json id --jq '.[3:][].id' \
             | xargs -r -n1 gh cache delete
