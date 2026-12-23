@@ -37,6 +37,27 @@ jobs:
           restore-keys: |
             ohlcv-
 
+      - name: Backup previous web page and backtest summary
+        run: |
+          STAMP=$(TZ=Asia/Kolkata date +"%Y-%m-%d_%H%M")
+          mkdir -p backups
+          if [ -f index.html ]; then cp index.html "backups/index_${STAMP}.html"; fi
+          if [ -f bt_summary.json ]; then cp bt_summary.json "backups/bt_summary_${STAMP}.json"; fi
+          # Keep newest 5 backups in repo to prevent bloat (full 30-day archive uploaded as artifact below)
+          ls -1t backups/index_*.html 2>/dev/null | tail -n +6 | xargs -r rm -f
+          ls -1t backups/bt_summary_*.json 2>/dev/null | tail -n +6 | xargs -r rm -f
+
+      - name: Archive backup snapshot as workflow artifact
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: backtest-backup-${{ github.run_id }}
+          path: |
+            index.html
+            bt_summary.json
+          retention-days: 30
+
       - name: Run backtest (bt_summary.json + bt_trades/, no Telegram, no index.html)
         env:
           RUN_MODE: backtest
@@ -45,12 +66,16 @@ jobs:
           # Daily clean baseline: re-download everything once a day after the close (picks up any
           # split/bonus adjustments), then re-seed the cache for tomorrow's 30-minute scans.
           FULL_REFRESH: "1"
+          SKIP_HOLIDAY: "0"
           BATCH_SIZE: ${{ vars.BATCH_SIZE || '50' }}
           BACKTEST_MONTHS: ${{ vars.BACKTEST_MONTHS || '6' }}
           MIN_BUY_SCORE: ${{ vars.MIN_BUY_SCORE || '3' }}
           MIN_SELL_SCORE: ${{ vars.MIN_SELL_SCORE || '2' }}
+          COST_PCT: ${{ vars.COST_PCT || '0' }}
           SL_PCT: ${{ vars.SL_PCT || '0' }}
           TRAILING_SL_PCT: ${{ vars.TRAILING_SL_PCT || '0' }}
+          SL_ATR_MULT: ${{ vars.SL_ATR_MULT || '0' }}
+          SL_USE_SUPERTREND: ${{ vars.SL_USE_SUPERTREND || '0' }}
           MIN_HOLD_BARS: ${{ vars.MIN_HOLD_BARS || '0' }}
           COOLDOWN_BARS: ${{ vars.COOLDOWN_BARS || '0' }}
         run: python main.py
@@ -61,6 +86,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add bt_summary.json
           if [ -d bt_trades ]; then git add -A bt_trades; fi
+          if [ -d backups ]; then git add -A backups; fi
           if git diff --staged --quiet; then
             echo "No changes to commit"
             exit 0

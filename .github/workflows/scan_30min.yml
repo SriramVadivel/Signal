@@ -50,8 +50,14 @@ jobs:
         env:
           RUN_MODE: scan
           FULL_REFRESH: ${{ inputs.full_refresh && '1' || '0' }}
+          FAST_INTRADAY_TAIL: "1"
+          SKIP_HOLIDAY: ${{ inputs.full_refresh && '0' || '1' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # Alert rule: all | confluence | watchlist | best_tf (set via repo Variables)
+          ALERT_RULE: ${{ vars.ALERT_RULE || 'all' }}
+          ALERT_MIN_CONFLUENCE: ${{ vars.ALERT_MIN_CONFLUENCE || '4' }}
+          WATCHLIST_TICKERS: ${{ vars.WATCHLIST_TICKERS || '' }}
           # Optional repository variable INTERVAL / ALERT_TIMEFRAME for Telegram alerts:
           # 1d (default), 30m, 1h, 2h, 4h, 1w, 1mo. The dashboard always computes all 7 timeframes.
           INTERVAL: ${{ vars.INTERVAL || '1d' }}
