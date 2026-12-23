@@ -47,6 +47,12 @@ jobs:
           FULL_REFRESH: "1"
           BATCH_SIZE: ${{ vars.BATCH_SIZE || '50' }}
           BACKTEST_MONTHS: ${{ vars.BACKTEST_MONTHS || '6' }}
+          MIN_BUY_SCORE: ${{ vars.MIN_BUY_SCORE || '3' }}
+          MIN_SELL_SCORE: ${{ vars.MIN_SELL_SCORE || '2' }}
+          SL_PCT: ${{ vars.SL_PCT || '0' }}
+          TRAILING_SL_PCT: ${{ vars.TRAILING_SL_PCT || '0' }}
+          MIN_HOLD_BARS: ${{ vars.MIN_HOLD_BARS || '0' }}
+          COOLDOWN_BARS: ${{ vars.COOLDOWN_BARS || '0' }}
         run: python main.py
 
       - name: Commit and push backtest results
