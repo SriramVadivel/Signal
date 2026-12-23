@@ -114,9 +114,20 @@ except Exception:
 # --- Strategy inputs (same defaults as the Pine script; env-overridable) ---
 MIN_BUY_SCORE = int(os.getenv("MIN_BUY_SCORE", "3") or 3)
 MIN_SELL_SCORE = int(os.getenv("MIN_SELL_SCORE", "2") or 2)
-# --- Stop-loss / anti-whipsaw controls for backtest (0 = disabled, pure signal exit) ---
+# --- Fast incremental tail fetch, holiday calendar & alert filtering ---
+FAST_INTRADAY_TAIL = os.getenv("FAST_INTRADAY_TAIL", "1") != "0"
+SKIP_HOLIDAY = os.getenv("SKIP_HOLIDAY", "1") == "1"
+HOLIDAYS_FILE = Path(os.getenv("HOLIDAYS_FILE", BASE_DIR / "nse_holidays.json"))
+WATCHLIST_FILE = Path(os.getenv("WATCHLIST_FILE", BASE_DIR / "watchlist.txt"))
+WATCHLIST_TICKERS = os.getenv("WATCHLIST_TICKERS", "")
+ALERT_RULE = (os.getenv("ALERT_RULE", "all") or "all").strip().lower()  # all | confluence | watchlist | best_tf
+ALERT_MIN_CONFLUENCE = max(2, int(os.getenv("ALERT_MIN_CONFLUENCE", "4") or 4))
+# --- Cost/slippage, stop-loss & anti-whipsaw controls for backtest ---
+COST_PCT = float(os.getenv("COST_PCT", "0") or 0)               # round-trip % (brokerage+STT+slippage), e.g. 0.20
 SL_PCT = float(os.getenv("SL_PCT", "0") or 0)                   # e.g. 3.0 = fixed 3% hard stop below entry
 TRAILING_SL_PCT = float(os.getenv("TRAILING_SL_PCT", "0") or 0) # e.g. 5.0 = trailing stop below peak close
+SL_ATR_MULT = float(os.getenv("SL_ATR_MULT", "0") or 0)         # e.g. 2.0 = 2x ATR(14) volatility trailing stop
+SL_USE_SUPERTREND = os.getenv("SL_USE_SUPERTREND", "0") == "1"  # 1 = exit immediately when Supertrend turns bearish
 SL_INTRABAR = os.getenv("SL_INTRABAR", "0") == "1"              # 1 = trigger SL on bar Low instead of Close
 MIN_HOLD_BARS = max(0, int(os.getenv("MIN_HOLD_BARS", "0") or 0))
 COOLDOWN_BARS = max(0, int(os.getenv("COOLDOWN_BARS", "0") or 0))
@@ -254,14 +265,13 @@ def normalize_ticker(sym: Any) -> str:
 
 
 def read_tickers_txt() -> list[str]:
-    """Read tickers from tickers.txt (case-safe fallback to Tickers.txt)."""
-    path = TICKERS_FILE
+    """Read tickers from Tickers.txt (preferred, matches build_universe.py) with tickers.txt fallback."""
+    path = BASE_DIR / "Tickers.txt"
     if not path.exists():
-        alt = BASE_DIR / "Tickers.txt"
-        if alt.exists():
-            path = alt
+        if TICKERS_FILE.exists():
+            path = TICKERS_FILE
         else:
-            log.error("Neither tickers.txt nor Tickers.txt found")
+            log.error("Neither Tickers.txt nor tickers.txt found")
             return []
 
     tickers: list[str] = []
@@ -271,6 +281,32 @@ def read_tickers_txt() -> list[str]:
         if t:
             tickers.append(t)
     return list(dict.fromkeys(tickers))
+
+
+def load_nse_holidays() -> dict[str, str]:
+    """Load NSE holiday map {YYYY-MM-DD: Holiday Name} from nse_holidays.json."""
+    try:
+        data = json.loads(HOLIDAYS_FILE.read_text(encoding="utf-8"))
+        hols = data.get("holidays", data) if isinstance(data, dict) else {}
+        return {str(k).strip(): str(v).strip() for k, v in hols.items()} if isinstance(hols, dict) else {}
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return {}
+
+
+def load_watchlist() -> set[str]:
+    """Load watchlist symbols from WATCHLIST_TICKERS env var and optional watchlist.txt."""
+    out: set[str] = set()
+    for part in WATCHLIST_TICKERS.split(","):
+        t = normalize_ticker(part)
+        if t:
+            out.add(t)
+    if WATCHLIST_FILE.exists():
+        for line in WATCHLIST_FILE.read_text(encoding="utf-8").splitlines():
+            clean = line.split("#", 1)[0].strip()
+            t = normalize_ticker(clean)
+            if t:
+                out.add(t)
+    return out
 
 
 def _safe_float(val: Any, digits: int | None = None) -> float | None:
@@ -644,23 +680,42 @@ def fetch_interval_cached(
     n_added = 0
     redo: list[str] = []
     cache_fallback = False
+    tail_mode = ""
+
+    # Fast path for 30-min scans: fetch ONLY the latest closed tail candle(s) and combine with cache!
     if fresh and delta_start:
-        delta = fetch_interval_batched(fresh, interval, period, min_bars=1, start=delta_start)
-        if not delta:
-            cache_fallback = True
-            log.warning("[%s] incremental download returned no bars (market closed or Yahoo issue) - using cache", interval)
-        for t in fresh:
-            old, new = usable[t], delta.get(t)
-            if new is None or new.empty:
-                merged[t] = old
-                continue
-            comb = _merge_bars(old, new)
-            if comb is None:
-                redo.append(t)
-                continue
-            n_added += max(0, len(comb) - len(old))
-            merged[t] = comb
-        full_list += redo
+        now_ist_dt = now.to_pydatetime().astimezone(IST)
+        min_age_days = (now - min(last_utc[t] for t in fresh)).total_seconds() / 86400.0
+        if FAST_INTRADAY_TAIL and RUN_MODE == "scan" and interval == "1d" and min_age_days <= 4.0 and (now_ist_dt.hour, now_ist_dt.minute) < (15, 35):
+            # 1D bar cannot be closed mid-session — reuse cached daily bars with ZERO Yahoo download!
+            merged = dict(usable)
+            tail_mode = "cache_reuse_midday"
+            log.info("[1d] mid-session scan — reused %d cached tickers (0 bytes fetched from Yahoo)", len(merged))
+        else:
+            if FAST_INTRADAY_TAIL and RUN_MODE == "scan" and interval == "30m" and min_age_days <= 1.6:
+                delta = fetch_interval_batched(fresh, interval, "1d", min_bars=1, start=None)
+                tail_mode = "tail_1d"
+            elif FAST_INTRADAY_TAIL and RUN_MODE == "scan" and interval == "1h" and min_age_days <= 1.6:
+                delta = fetch_interval_batched(fresh, interval, "2d", min_bars=1, start=None)
+                tail_mode = "tail_2d"
+            else:
+                delta = fetch_interval_batched(fresh, interval, period, min_bars=1, start=delta_start)
+                tail_mode = f"delta_{delta_start}"
+            if not delta:
+                cache_fallback = True
+                log.warning("[%s] incremental download returned no bars (market closed or Yahoo issue) - using cache", interval)
+            for t in fresh:
+                old, new = usable[t], delta.get(t)
+                if new is None or new.empty:
+                    merged[t] = old
+                    continue
+                comb = _merge_bars(old, new)
+                if comb is None:
+                    redo.append(t)
+                    continue
+                n_added += max(0, len(comb) - len(old))
+                merged[t] = comb
+            full_list += redo
 
     full: dict[str, pd.DataFrame] = {}
     if full_list:
@@ -677,7 +732,7 @@ def fetch_interval_cached(
     _save_cache(interval, period, trimmed, full_at)
 
     elapsed_i = round(time.time() - t0, 1)
-    mode_lbl = "full" if force_full else ("delta" if delta_start else "cold")
+    mode_lbl = "full" if force_full else (tail_mode or ("delta" if delta_start else "cold"))
     fstat = _HEALTH["fetch"].setdefault(interval, {})
     fstat.update({
         "mode": mode_lbl,
@@ -961,6 +1016,8 @@ def compute_signals(df: pd.DataFrame) -> pd.DataFrame:
     out["EMA_state"] = np.where(ema_buy, "BUY", np.where(ema_sell, "SELL", "NONE"))
     out["ADX_state"] = np.where(adx_buy, "BUY", np.where(adx_sell, "SELL", "NONE"))
     out["ADX"] = adx
+    out["ATR"] = rma(true_range(df, handle_na=True), 14)
+    out["ST_dir"] = st_dir
 
     base_buy = sum(buy_pts(s) for s in states.values())
     base_sell = sum(sell_pts(s) for s in states.values())
@@ -1124,7 +1181,9 @@ def backtest_signals(
         held_b = i_bar - entry_bar
         out_bs = int(round(buy_scores[i_bar])) if not math.isnan(buy_scores[i_bar]) else 0
         out_ss = int(round(sell_scores[i_bar])) if not math.isnan(sell_scores[i_bar]) else 0
-        rets.append((exit_px - entry_price) / entry_price)
+        gross_ret = (exit_px - entry_price) / entry_price
+        cost_dec = (COST_PCT / 100.0) if (not is_open and COST_PCT > 0) else 0.0
+        rets.append(gross_ret - cost_dec)
         bars_held.append(held_b)
         trades.append([
             entry_ts,
@@ -1173,6 +1232,9 @@ def backtest_signals(
 
             hit_sl = SL_PCT > 0 and probe_px <= entry_price * (1.0 - SL_PCT / 100.0)
             hit_tsl = TRAILING_SL_PCT > 0 and probe_px <= peak_price * (1.0 - TRAILING_SL_PCT / 100.0)
+            atr_val = float(window["ATR"].iloc[i]) if "ATR" in window.columns and pd.notna(window["ATR"].iloc[i]) else 0.0
+            hit_atr = SL_ATR_MULT > 0 and atr_val > 0 and probe_px <= (peak_price - SL_ATR_MULT * atr_val)
+            st_flip = SL_USE_SUPERTREND and "ST_dir" in window.columns and float(window["ST_dir"].iloc[i]) > 0
             hit_sig = ns == "SELL" and held >= MIN_HOLD_BARS
 
             if hit_sl:
@@ -1183,6 +1245,15 @@ def backtest_signals(
             elif hit_tsl:
                 tstop_px = peak_price * (1.0 - TRAILING_SL_PCT / 100.0) if SL_INTRABAR else price
                 _close_trade(i, min(tstop_px, price) if SL_INTRABAR else price, "TSL", 0)
+                cooldown_until = i + COOLDOWN_BARS + 1 if COOLDOWN_BARS > 0 else -1
+                in_pos = False
+            elif hit_atr:
+                astop_px = peak_price - SL_ATR_MULT * atr_val if SL_INTRABAR else price
+                _close_trade(i, min(astop_px, price) if SL_INTRABAR else price, "ATR_SL", 0)
+                cooldown_until = i + COOLDOWN_BARS + 1 if COOLDOWN_BARS > 0 else -1
+                in_pos = False
+            elif st_flip:
+                _close_trade(i, price, "ST_SL", 0)
                 cooldown_until = i + COOLDOWN_BARS + 1 if COOLDOWN_BARS > 0 else -1
                 in_pos = False
             elif hit_sig:
@@ -1258,8 +1329,11 @@ def write_bt_summary(backtest_map: dict[str, dict[str, list[Any]]], health: dict
     doc: dict[str, Any] = {
         "updated_ist": now_ist.strftime("%Y-%m-%d %H:%M"),
         "months": BACKTEST_MONTHS,
+        "cost_pct": COST_PCT,
         "sl_pct": SL_PCT,
         "trailing_sl_pct": TRAILING_SL_PCT,
+        "sl_atr_mult": SL_ATR_MULT,
+        "sl_use_supertrend": SL_USE_SUPERTREND,
         "min_hold_bars": MIN_HOLD_BARS,
         "cooldown_bars": COOLDOWN_BARS,
         "backtest": backtest_map,
@@ -1354,31 +1428,57 @@ def send_telegram(text: str) -> bool:
     return True
 
 
-def notify(results: list[dict[str, Any]]) -> None:
+def notify(results: list[dict[str, Any]], screener_rows: list[dict[str, Any]] | None = None, bt_map: dict[str, Any] | None = None) -> None:
     if not results:
         return
     state = load_state()
+    watchlist = load_watchlist() if ALERT_RULE == "watchlist" else set()
+    scr_by_tk = {r["t"]: r for r in (screener_rows or [])}
+    bt_source = bt_map or load_bt_summary().get("backtest", {})
+
+    def _passes_rule(tk: str, sig: str) -> str | None:
+        if ALERT_RULE == "watchlist":
+            return "Watchlist" if tk in watchlist else None
+        if ALERT_RULE == "confluence":
+            row = scr_by_tk.get(tk, {})
+            tfs = row.get("tf", {})
+            target = "B" if sig == "BUY" else "S"
+            aligned = sum(1 for v in tfs.values() if isinstance(v, dict) and v.get("s") == target)
+            return f"Confluence {aligned}/{len(tfs)}" if aligned >= ALERT_MIN_CONFLUENCE else None
+        if ALERT_RULE == "best_tf":
+            m = bt_source.get(tk, {})
+            best_tf, best_net = None, -1e9
+            for tf_id, arr in m.items():
+                if isinstance(arr, list) and len(arr) >= 6 and arr[0] > 0 and arr[5] > best_net:
+                    best_tf, best_net = tf_id, arr[5]
+            return f"Best TF ({best_tf}, {best_net:+.1f}%)" if best_tf == ALERT_TIMEFRAME else None
+        return ""
+
     blocks: list[str] = []
     sent_keys: dict[str, str] = {}
     for r in results:
         sig = r["new_signal"]
         if not sig:
             continue
+        reason_tag = _passes_rule(r["ticker"], sig)
+        if reason_tag is None:
+            continue
         key = f"{r['ticker']}|{ALERT_TIMEFRAME}|{sig}"
         if state.get(key) == r["bar_ts"]:
             continue
         icon = "🟢" if sig == "BUY" else "🔴"
         detail = ", ".join(f"{i['name']}: {i['label']}" for i in r["inds"])
+        rule_line = f" | {html.escape(reason_tag)}" if reason_tag else ""
         blocks.append(
-            f"{icon} <b>{html.escape(r['ticker'])}</b> [{ALERT_TIMEFRAME}] {sig} @ {r['close']:.2f}\n"
+            f"{icon} <b>{html.escape(r['ticker'])}</b> [{ALERT_TIMEFRAME}] {sig} @ {r['close']:.2f}{rule_line}\n"
             f"Score BUY {r['buy_score']:.0f} | SELL {r['sell_score']:.0f} ({html.escape(r['bar_ts'])})\n"
             f"<i>{html.escape(detail)}</i>"
         )
         sent_keys[key] = r["bar_ts"]
     if not blocks:
-        log.info("No new %s BUY/SELL signals for Telegram", ALERT_TIMEFRAME)
+        log.info("No new %s BUY/SELL signals matching ALERT_RULE=%s for Telegram", ALERT_TIMEFRAME, ALERT_RULE)
         return
-    if send_telegram(f"📈 <b>Signal alerts ({ALERT_TIMEFRAME})</b>\n\n" + "\n\n".join(blocks)):
+    if send_telegram(f"📈 <b>Signal alerts ({ALERT_TIMEFRAME} · {ALERT_RULE})</b>\n\n" + "\n\n".join(blocks)):
         state.update(sent_keys)
         save_state(state)
 
@@ -1567,12 +1667,12 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     background: rgba(8, 12, 20, 0.94);
     backdrop-filter: blur(10px);
     border-bottom: 1px solid var(--border);
-    padding: 9px 18px;
+    padding: 7px 14px;
   }
   .topbar-inner {
-    max-width: 1680px; margin: 0 auto;
+    width: 100%; max-width: 100%; margin: 0;
     display: flex; align-items: center; justify-content: space-between;
-    gap: 12px; flex-wrap: wrap;
+    gap: 10px; flex-wrap: wrap;
   }
   .brand { display: flex; align-items: center; gap: 10px; }
   .brand-logo {
@@ -1618,43 +1718,44 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   .health-pill.error { background: var(--sell-bg); color: #fda4af; border-color: var(--sell-bd); }
 
   /* Layout */
-  main.container { max-width: 1680px; margin: 0 auto; padding: 14px 18px 40px; }
+  main.container { width: 100%; max-width: 100%; margin: 0; padding: 10px 14px 20px; }
   .page { display: none; }
   .page.active { display: block; }
 
-  /* KPI Cards */
+  /* KPI Cards — exact 6-column symmetry */
   .kpi-grid {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-    gap: 10px; margin-bottom: 12px;
+    display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 8px; margin-bottom: 8px;
   }
   .kpi {
     background: var(--surface); border: 1px solid var(--border);
-    border-radius: var(--radius); padding: 11px 14px;
+    border-radius: 9px; padding: 9px 12px;
+    display: flex; flex-direction: column; justify-content: center;
   }
-  .kpi-label { font-size: 10.5px; color: var(--text-dim); text-transform: uppercase; letter-spacing: .5px; }
-  .kpi-val { font-size: 19px; font-weight: 700; margin-top: 3px; font-family: var(--font-mono); }
-  .kpi-sub { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+  .kpi-label { font-size: 10px; color: var(--text-dim); text-transform: uppercase; letter-spacing: .45px; }
+  .kpi-val { font-size: 18px; font-weight: 700; margin-top: 2px; font-family: var(--font-mono); line-height: 1.2; }
+  .kpi-sub { font-size: 10.5px; color: var(--text-muted); margin-top: 2px; }
 
   /* Tile-based Filter Panel */
   .filter-panel {
     background: var(--surface); border: 1px solid var(--border);
-    border-radius: var(--radius); padding: 10px 12px; margin-bottom: 12px;
-    display: flex; flex-direction: column; gap: 8px;
+    border-radius: 9px; padding: 8px 10px; margin-bottom: 8px;
+    display: flex; flex-direction: column; gap: 6px;
   }
   .filter-row {
-    display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
   }
   .tile-group {
     display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px;
   }
   .tile-lbl {
-    font-size: 10px; font-weight: 700; color: var(--text-muted);
-    text-transform: uppercase; letter-spacing: .45px; margin-right: 3px;
+    font-size: 9.5px; font-weight: 700; color: var(--text-muted);
+    text-transform: uppercase; letter-spacing: .45px; margin-right: 2px;
   }
   .tile {
     background: var(--bg); color: var(--text-dim);
-    border: 1px solid var(--border); border-radius: 7px;
-    padding: 4px 9px; font-size: 11.5px; font-weight: 600;
+    border: 1px solid var(--border); border-radius: 6px;
+    padding: 3px 8px; font-size: 11px; font-weight: 600;
     cursor: pointer; transition: all .12s ease;
     display: inline-flex; align-items: center; gap: 4px;
     user-select: none; white-space: nowrap;
@@ -1673,11 +1774,8 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     padding: 0 4px; border-radius: 99px;
   }
   .tile-scroll {
-    display: flex; flex-wrap: nowrap; gap: 4px; overflow-x: auto;
-    padding-bottom: 2px; scrollbar-width: thin;
+    display: flex; flex-wrap: wrap; gap: 4px;
   }
-  .tile-scroll::-webkit-scrollbar { height: 5px; }
-  .tile-scroll::-webkit-scrollbar-thumb { background: var(--border-bright); border-radius: 99px; }
 
   /* Score Stepper & Inputs */
   .stepper {
@@ -1715,71 +1813,75 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     background: var(--warn-bg); color: #fcd34d; border: 1px solid rgba(245,158,11,.35);
   }
 
-  /* Breadth & Insights */
+  /* Breadth & Insights — symmetric 50/50 split & full-width action chips */
   .insights-grid {
-    display: grid; grid-template-columns: minmax(290px, 1.05fr) minmax(320px, 1fr);
-    gap: 10px; margin-bottom: 12px;
+    display: grid; grid-template-columns: 1fr 1fr;
+    gap: 8px; margin-bottom: 8px; align-items: stretch;
   }
-  @media (max-width: 980px) { .insights-grid { grid-template-columns: 1fr; } }
   .insight-card {
     background: var(--surface); border: 1px solid var(--border);
-    border-radius: var(--radius); padding: 11px 13px;
+    border-radius: 9px; padding: 9px 11px;
+    display: flex; flex-direction: column; justify-content: center;
   }
   .insight-title {
-    font-size: 10.5px; font-weight: 700; color: var(--text-dim);
-    text-transform: uppercase; letter-spacing: .45px; margin-bottom: 8px;
+    font-size: 10px; font-weight: 700; color: var(--text-dim);
+    text-transform: uppercase; letter-spacing: .45px; margin-bottom: 6px;
     display: flex; justify-content: space-between; align-items: center;
   }
-  .action-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .action-chips {
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 6px; flex: 1; align-items: stretch;
+  }
   .action-chip {
     background: var(--bg); border: 1px solid var(--border); color: var(--text);
-    border-radius: 8px; padding: 7px 10px; cursor: pointer;
-    display: inline-flex; flex-direction: column; align-items: flex-start; gap: 1px;
-    min-width: 104px; transition: all .15s ease; text-align: left;
+    border-radius: 7px; padding: 7px 9px; cursor: pointer;
+    display: flex; flex-direction: column; justify-content: center; align-items: flex-start; gap: 2px;
+    min-width: 0; transition: all .15s ease; text-align: left;
   }
   .action-chip:hover { border-color: var(--border-bright); background: var(--surface-2); }
   .action-chip.active { border-color: var(--accent); background: var(--accent-bg); }
-  .action-chip .c-lbl { font-size: 10px; color: var(--text-dim); font-weight: 600; }
-  .action-chip .c-val { font-size: 16px; font-weight: 800; font-family: var(--font-mono); line-height: 1.15; }
-  .action-chip .c-sub { font-size: 9.5px; color: var(--text-muted); }
+  .action-chip .c-lbl { font-size: 10px; color: var(--text-dim); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; width: 100%; }
+  .action-chip .c-val { font-size: 18px; font-weight: 800; font-family: var(--font-mono); line-height: 1.1; }
+  .action-chip .c-sub { font-size: 9.5px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; width: 100%; }
 
   .breadth-row {
-    display: grid; grid-template-columns: 36px 1fr 78px; align-items: center;
-    gap: 8px; margin-bottom: 5px; cursor: pointer; padding: 2px 4px; border-radius: 5px;
+    display: grid; grid-template-columns: 32px 1fr 68px; align-items: center;
+    gap: 7px; margin-bottom: 3px; cursor: pointer; padding: 1px 4px; border-radius: 4px;
   }
+  .breadth-row:last-child { margin-bottom: 0; }
   .breadth-row:hover { background: var(--surface-2); }
   .breadth-row.active { background: var(--accent-bg); }
   .breadth-bar {
-    height: 10px; border-radius: 99px; overflow: hidden;
+    height: 9px; border-radius: 99px; overflow: hidden;
     display: flex; background: var(--bg); border: 1px solid rgba(34,48,75,.5);
   }
   .breadth-seg-b { background: var(--buy); }
   .breadth-seg-n { background: #334155; }
   .breadth-seg-s { background: var(--sell); }
 
-  /* TF comparison cards (Page 2) */
+  /* TF comparison cards (Page 2) — exact 7-column symmetry */
   .tf-strip {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
-    gap: 8px; margin-bottom: 12px;
+    display: grid; grid-template-columns: repeat(7, minmax(0, 1fr));
+    gap: 7px; margin-bottom: 8px;
   }
   .tf-card {
     background: var(--surface); border: 1px solid var(--border);
-    border-radius: 9px; padding: 10px 12px; cursor: pointer; transition: all .15s ease;
+    border-radius: 8px; padding: 8px 10px; cursor: pointer; transition: all .15s ease;
   }
   .tf-card:hover { border-color: var(--border-bright); }
   .tf-card.active { border-color: var(--accent); background: var(--accent-bg); }
-  .tf-card-head { display: flex; justify-content: space-between; align-items: center; font-weight: 700; font-size: 12.5px; }
-  .tf-card-pnl { font-family: var(--font-mono); font-size: 15px; font-weight: 700; margin: 4px 0 2px; }
-  .tf-card-meta { font-size: 11px; color: var(--text-dim); display: flex; justify-content: space-between; }
+  .tf-card-head { display: flex; justify-content: space-between; align-items: center; font-weight: 700; font-size: 12px; }
+  .tf-card-pnl { font-family: var(--font-mono); font-size: 14px; font-weight: 700; margin: 3px 0 2px; }
+  .tf-card-meta { font-size: 10.5px; color: var(--text-dim); display: flex; justify-content: space-between; gap: 4px; }
 
   /* Tables */
   .table-wrap {
     overflow-x: auto; background: var(--surface);
-    border: 1px solid var(--border); border-radius: var(--radius);
+    border: 1px solid var(--border); border-radius: 9px;
   }
-  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  table { width: 100%; border-collapse: collapse; font-size: 11.8px; line-height: 1.32; }
   th, td {
-    padding: 7px 8px; border-bottom: 1px solid rgba(34, 48, 75, 0.7);
+    padding: 5px 7px; border-bottom: 1px solid rgba(34, 48, 75, 0.65);
     text-align: center; white-space: nowrap; vertical-align: middle;
   }
   thead th {
@@ -1913,18 +2015,18 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     font-size: 10.5px; color: var(--text-dim); margin-bottom: 4px; flex-wrap: wrap; gap: 6px;
   }
 
-  /* Analytics & Panels */
+  /* Analytics & Panels — symmetric 3-col grid */
   .analytics-grid {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
-    gap: 12px; margin-bottom: 14px;
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px; margin-bottom: 8px; align-items: stretch;
   }
   .panel {
     background: var(--surface); border: 1px solid var(--border);
-    border-radius: var(--radius); padding: 13px 15px;
+    border-radius: 9px; padding: 10px 12px;
   }
   .panel h3 {
-    margin: 0 0 10px; font-size: 13.5px; color: var(--text);
-    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
+    margin: 0 0 8px; font-size: 12.5px; color: var(--text);
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px;
   }
 
   /* Backtest Trade Drilldown */
@@ -1932,49 +2034,49 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   .bt-sub-row:hover { background: rgba(56, 189, 248, 0.08); }
   .bt-sub-row.active-tf { background: rgba(56, 189, 248, 0.14); outline: 1px solid rgba(56, 189, 248, 0.4); }
   .bt-trades-box {
-    margin-top: 12px; background: #0d1526;
-    border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 9px; padding: 12px;
+    margin-top: 8px; background: #0d1526;
+    border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 8px; padding: 9px 10px;
   }
   .bt-trades-head {
     display: flex; align-items: center; justify-content: space-between;
-    flex-wrap: wrap; gap: 8px; margin-bottom: 10px;
+    flex-wrap: wrap; gap: 6px; margin-bottom: 7px;
   }
-  .bt-trades-title { font-size: 12.5px; font-weight: 700; color: var(--accent); }
+  .bt-trades-title { font-size: 12px; font-weight: 700; color: var(--accent); }
   .bt-mini-kpis {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
-    gap: 6px; margin-bottom: 10px;
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+    gap: 6px; margin-bottom: 7px;
   }
   .bt-mini-kpi {
     background: var(--surface); border: 1px solid var(--border);
-    border-radius: 7px; padding: 6px 9px;
+    border-radius: 6px; padding: 5px 8px;
   }
-  .bt-mini-kpi .l { font-size: 9.5px; color: var(--text-muted); text-transform: uppercase; letter-spacing: .4px; }
-  .bt-mini-kpi .v { font-size: 13px; font-weight: 700; font-family: var(--font-mono); margin-top: 1px; }
+  .bt-mini-kpi .l { font-size: 9px; color: var(--text-muted); text-transform: uppercase; letter-spacing: .35px; }
+  .bt-mini-kpi .v { font-size: 12.5px; font-weight: 700; font-family: var(--font-mono); margin-top: 1px; }
   .bt-tr-row { cursor: pointer; }
   .bt-tr-row:hover { background: rgba(56,189,248,.06); }
   .bt-tr-row.skipped { opacity: 0.42; text-decoration: line-through; }
 
-  /* Guide Page */
+  /* Guide Page — symmetric 50/50 & 4x2 grids */
   .guide-hero {
     background: linear-gradient(135deg, rgba(14,165,233,0.12), rgba(16,185,129,0.08));
-    border: 1px solid var(--border-bright); border-radius: 12px;
-    padding: 16px 20px; margin-bottom: 14px;
+    border: 1px solid var(--border-bright); border-radius: 9px;
+    padding: 12px 15px; margin-bottom: 8px;
   }
-  .guide-hero h2 { margin: 0 0 6px; font-size: 18px; }
+  .guide-hero h2 { margin: 0 0 3px; font-size: 16px; }
   .guide-grid {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
-    gap: 12px; margin-bottom: 14px;
+    display: grid; grid-template-columns: 1fr 1fr;
+    gap: 8px; margin-bottom: 8px; align-items: stretch;
   }
   .sim-ind-btn {
-    background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
-    padding: 8px 10px; cursor: pointer; text-align: left; color: var(--text);
+    background: var(--bg); border: 1px solid var(--border); border-radius: 7px;
+    padding: 6px 9px; cursor: pointer; text-align: left; color: var(--text);
     display: flex; justify-content: space-between; align-items: center; gap: 6px;
     transition: all .12s;
   }
   .sim-ind-btn:hover { border-color: var(--border-bright); }
   .sim-ind-btn.s-B { background: var(--buy-bg); border-color: var(--buy-bd); }
   .sim-ind-btn.s-S { background: var(--sell-bg); border-color: var(--sell-bd); }
-  .sim-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 7px; }
+  .sim-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
   .session-bar {
     display: grid; grid-template-columns: 2fr 2fr 2.25fr; gap: 4px; margin-top: 6px;
   }
@@ -1982,6 +2084,45 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   .sess-blk {
     background: var(--surface-2); border: 1px solid var(--border-bright);
     border-radius: 6px; padding: 6px 8px; text-align: center; font-size: 11px;
+  }
+
+  /* Watchlist star & Changelog timeline */
+  .star-btn {
+    background: none; border: none; padding: 0 2px; cursor: pointer;
+    font-size: 13px; color: var(--text-muted); line-height: 1;
+  }
+  .star-btn:hover { color: #fcd34d; }
+  .star-btn.on { color: #facc15; }
+  /* Balanced 2-col Changelog grid */
+  #cl-timeline {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+  }
+  .cl-entry {
+    background: var(--surface); border: 1px solid var(--border);
+    border-left: 3px solid var(--accent); border-radius: 8px;
+    padding: 9px 12px; margin-bottom: 0;
+  }
+  .cl-entry.c-feat { border-left-color: var(--buy); }
+  .cl-entry.c-perf { border-left-color: var(--accent); }
+  .cl-entry.c-fix { border-left-color: var(--warn); }
+  .cl-entry.c-ops { border-left-color: #a855f7; }
+  .cl-head {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; flex-wrap: wrap; margin-bottom: 5px;
+  }
+  .cl-badge {
+    font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 99px;
+    text-transform: uppercase; letter-spacing: .35px;
+  }
+  .cl-badge.feat { background: var(--buy-bg); color: var(--buy); border: 1px solid var(--buy-bd); }
+  .cl-badge.perf { background: var(--accent-bg); color: var(--accent); border: 1px solid rgba(56,189,248,.4); }
+  .cl-badge.fix { background: var(--warn-bg); color: #fcd34d; border: 1px solid rgba(245,158,11,.4); }
+  .cl-badge.ops { background: rgba(168,85,247,.16); color: #d8b4fe; border: 1px solid rgba(168,85,247,.4); }
+  .cl-files { font-size: 11px; color: var(--text-muted); font-family: var(--font-mono); margin-top: 5px; }
+  pre.code-snip {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 7px;
+    padding: 9px 11px; overflow-x: auto; font-family: var(--font-mono);
+    font-size: 11px; color: #cbd5e1; margin: 6px 0 0;
   }
 
   /* Pager & Modals */
@@ -2014,15 +2155,28 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   .health-issue-fix { color: var(--buy); font-size: 11.5px; margin-top: 4px; }
 
   footer {
-    max-width: 1680px; margin: 0 auto; padding: 0 18px 24px;
-    font-size: 11px; color: var(--text-muted);
+    width: 100%; max-width: 100%; margin: 0; padding: 0 14px 14px;
+    font-size: 10.5px; color: var(--text-muted);
     display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px;
   }
-  @media (max-width: 720px) {
-    header.topbar { padding: 8px 12px; }
-    main.container { padding: 10px 10px 30px; }
-    .kpi-val { font-size: 17px; }
-    input.search { min-width: 140px; flex: 1; }
+  @media (max-width: 1200px) {
+    .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .tf-strip { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .analytics-grid { grid-template-columns: 1fr 1fr; }
+    .sim-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    #cl-timeline { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 900px) {
+    .insights-grid, .guide-grid, .analytics-grid { grid-template-columns: 1fr; }
+    .action-chips { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+  @media (max-width: 640px) {
+    header.topbar { padding: 7px 10px; }
+    main.container { padding: 8px 8px 18px; }
+    .kpi-grid, .tf-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .action-chips { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .kpi-val { font-size: 16px; }
+    input.search { min-width: 130px; flex: 1; }
   }
 </style>
 </head>
@@ -2043,6 +2197,7 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
       <button data-page="universe">Universe <span class="tab-count" id="tab-uni-cnt">0</span></button>
       <button data-page="trades">Trade Journal <span class="tab-count" id="tab-open-cnt">0</span></button>
       <button data-page="guide">How It Works</button>
+      <button data-page="changelog">Updates Journal</button>
     </nav>
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
       <button type="button" class="health-pill ok" id="health-pill" title="Click for scan schedule, cache stats & error diagnostics">● Checking…</button>
@@ -2069,6 +2224,7 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
           <span class="custom-tag" id="sc-score-tag" style="display:none;">CUSTOM</span>
         </div>
         <div class="spacer"></div>
+        <button type="button" class="btn btn-sm" id="sc-wl-export" title="Download starred tickers as watchlist.txt for Telegram ALERT_RULE=watchlist">⬇ Watchlist</button>
         <div class="tile-group" id="sc-view-tiles"></div>
         <div class="tile-group" id="sc-size-tiles"></div>
         <span class="muted mono" id="sc-count">0 rows</span>
@@ -2092,7 +2248,7 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   <section id="page-backtest" class="page">
     <div class="kpi-grid" id="bt-kpis"></div>
     <div class="tf-strip" id="bt-tf-strip"></div>
-    <div class="insight-card" id="bt-sector-chart" style="margin-bottom:12px;"></div>
+    <div class="insight-card" id="bt-sector-chart" style="margin-bottom:8px;"></div>
 
     <div class="filter-panel">
       <div class="filter-row">
@@ -2101,6 +2257,7 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
           <span class="tile-lbl">Alloc (₹)</span>
           <input type="number" id="bt-alloc" min="100" step="500" style="width:105px" class="inline-input mono">
         </div>
+        <div class="tile-group" id="bt-cost-tiles"></div>
         <div class="tile-group" id="bt-sl-tiles"></div>
         <div class="tile-group" id="bt-hold-tiles"></div>
         <div class="tile-group" id="bt-cd-tiles"></div>
@@ -2201,7 +2358,7 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     </div>
 
     <!-- 1. End-to-End Pipeline SVG -->
-    <div class="panel" style="margin-bottom:14px;">
+    <div class="panel" style="margin-bottom:8px;">
       <h3>1. End-to-End Signal Pipeline</h3>
       <div class="chart-box" style="margin:0;padding:12px;">
         <svg viewBox="0 0 1120 155" preserveAspectRatio="xMidYMid meet">
@@ -2323,7 +2480,7 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     </div>
 
     <!-- 4. Complete 8-Indicator Basis Table -->
-    <div class="panel" style="margin-bottom:14px;">
+    <div class="panel" style="margin-bottom:8px;">
       <h3>4. All 8 Indicators — Exact Basis &amp; Scoring Rules</h3>
       <div class="table-wrap" style="border:none;">
         <table class="ind-grid-table">
@@ -2371,6 +2528,61 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
           </div>
         </div>
       </div>
+    </div>
+  </section>
+  <!-- ======================= PAGE 6: UPDATES JOURNAL ======================= -->
+  <section id="page-changelog" class="page">
+    <div class="guide-hero">
+      <h2>Repository Updates &amp; Engineering Journal</h2>
+      <div class="dim" style="max-width:980px;">
+        A running changelog of architecture upgrades, fetch optimizations, backtest safeguards, UI refinements, and operational runbooks for the <b>Signal</b> NSE Screener repository.
+      </div>
+    </div>
+
+    <div class="guide-grid">
+      <div class="panel">
+        <h3>Add Personal Journal Note <span class="muted" style="font-weight:400;">Saved in localStorage</span></h3>
+        <div class="trade-form-grid" style="grid-template-columns:1fr 140px;margin-bottom:8px;">
+          <div class="field"><label>Title / Milestone</label><input id="cl-note-title" placeholder="e.g. Tested 2% SL on Midcap 150…"></div>
+          <div class="field"><label>Category</label>
+            <select id="cl-note-cat"><option value="feat">Feature</option><option value="perf">Perf</option><option value="fix">Fix</option><option value="ops">Ops</option></select>
+          </div>
+          <div class="field" style="grid-column:span 2;"><label>Notes / Findings</label><input id="cl-note-body" placeholder="Observation, config change, or follow-up action…"></div>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" id="cl-note-add">+ Add Entry</button>
+        <div id="cl-user-notes" style="margin-top:10px;"></div>
+      </div>
+
+      <div class="panel">
+        <h3>Ops Runbook — Cron Jitter, Cleanup &amp; Storage</h3>
+        <div style="font-size:12px;" class="dim">
+          <b style="color:var(--accent);">1. Eliminate GitHub Actions Cron Jitter (cron-job.org)</b><br>
+          Free GitHub Actions <code>schedule:</code> can lag 5–20 min at peak UTC hours. Use a free external trigger calling <code>workflow_dispatch</code> at <b>09:45, 10:15 … 15:40 IST</b>:
+          <pre class="code-snip">POST https://api.github.com/repos/&lt;OWNER&gt;/Signal/actions/workflows/scan_30min.yml/dispatches
+Authorization: Bearer &lt;FINE_GRAINED_PAT (actions:write)&gt;
+Content-Type: application/json
+
+{"ref":"main","inputs":{"full_refresh":false}}</pre>
+        </div>
+        <div style="font-size:12px;margin-top:10px;" class="dim">
+          <b style="color:#fcd34d;">2. Fix Windows NTFS Case Collision (<code>Tickers.txt</code> vs <code>tickers.txt</code>)</b><br>
+          Run once on Linux / GitHub Codespace / Git Bash (safe — keeps <code>Tickers.txt</code> intact):
+          <pre class="code-snip">git rm --cached tickers.txt &amp;&amp; git commit -m "Remove duplicate lowercase tickers.txt"</pre>
+        </div>
+        <div style="font-size:12px;margin-top:10px;" class="dim">
+          <b style="color:var(--buy);">3. Keep Main Repo History Lean</b><br>
+          <code>Backtest_Scan.yml</code> now keeps only the <b>5 newest</b> <code>backups/</code> files on-repo and archives 30 days of snapshots in GitHub Actions Artifacts. When <code>bt_trades/</code> grows large, optionally publish <code>bt_trades/</code> to a dedicated <code>gh-pages</code> branch or Release asset so daily commits stay tiny.
+        </div>
+        <div style="font-size:12px;margin-top:10px;" class="dim">
+          <b style="color:var(--text);">4. Telegram Alert Rules (Repo Variables)</b><br>
+          Set <code>ALERT_RULE</code> to <code>all</code> | <code>confluence</code> (with <code>ALERT_MIN_CONFLUENCE=4</code>) | <code>watchlist</code> (with <code>WATCHLIST_TICKERS=BEL.NS,INFY.NS</code> or commit <code>watchlist.txt</code>) | <code>best_tf</code>.
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h3>Changelog Timeline</h3>
+      <div id="cl-timeline"></div>
     </div>
   </section>
 </main>
@@ -2463,6 +2675,8 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
   const LS_PREFS = "signal_ui_prefs_v1";
   const LS_SCORE = "signal_score_cfg_v1";
   const LS_BTSL = "signal_bt_sl_v1";
+  const LS_WL = "signal_watchlist_v1";
+  const LS_CLNOTES = "signal_cl_notes_v1";
 
   const LIVE_MAP = new Map();
   for (const r of (D.screener || [])) LIVE_MAP.set(r.t, r);
@@ -2486,6 +2700,8 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     prefs: loadPrefs(),
     scoreCfg: loadScoreCfg(),
     btSl: loadBtSl(),
+    watchlist: loadWatchlist(),
+    clNotes: loadClNotes(),
     expandedSc: new Set(),
     expandedBt: new Set(),
     selectedBtTf: {},
@@ -2526,10 +2742,23 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
   function loadBtSl() {
     try {
       const p = JSON.parse(localStorage.getItem(LS_BTSL) || "{}");
-      return { fixedSl: Number(p.fixedSl) || 0, minHold: parseInt(p.minHold, 10) || 0, cooldown: parseInt(p.cooldown, 10) || 0 };
-    } catch { return { fixedSl: 0, minHold: 0, cooldown: 0 }; }
+      return {
+        fixedSl: Number(p.fixedSl) || 0,
+        minHold: parseInt(p.minHold, 10) || 0,
+        cooldown: parseInt(p.cooldown, 10) || 0,
+        costPct: p.costPct != null ? (Number(p.costPct) || 0) : (Number(META.cost_pct) || 0),
+      };
+    } catch { return { fixedSl: 0, minHold: 0, cooldown: 0, costPct: 0 }; }
   }
   function saveBtSl() { localStorage.setItem(LS_BTSL, JSON.stringify(state.btSl)); }
+  function loadWatchlist() {
+    try { const a = JSON.parse(localStorage.getItem(LS_WL) || "[]"); return new Set(Array.isArray(a) ? a : []); } catch { return new Set(); }
+  }
+  function saveWatchlist() { localStorage.setItem(LS_WL, JSON.stringify([...state.watchlist].sort())); }
+  function loadClNotes() {
+    try { const a = JSON.parse(localStorage.getItem(LS_CLNOTES) || "[]"); return Array.isArray(a) ? a : []; } catch { return []; }
+  }
+  function saveClNotes() { localStorage.setItem(LS_CLNOTES, JSON.stringify(state.clNotes)); }
 
   // ---------------- Dynamic Signal Threshold Evaluator ----------------
   function scoreToSig(bs, ss) {
@@ -2624,7 +2853,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     const nowIso = new Date().toISOString();
     return {
       id: "tr_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 6),
-      ticker, tf: tf || state.prefs.focusTf || "1D",
+      ticker, tf: (tf && tf !== "BEST") ? tf : (state.prefs.focusTf !== "BEST" ? state.prefs.focusTf : "1D"),
       side: "BUY", entrySignal: "BUY", entryPrice: Number(ep.toFixed(2)), entryDate: todayStr(),
       qty, stopLoss: slPrice, targetPrice: null,
       isExited: false, exitSignal: "SELL", exitPrice: null, exitDate: "",
@@ -2670,7 +2899,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     if (META.failed && META.failed.length) {
       document.getElementById("footer-failed").textContent = `No data (${META.failed.length}): ${META.failed.slice(0, 12).join(", ")}${META.failed.length > 12 ? "…" : ""}`;
     }
-    if (!TF_IDS.includes(state.prefs.focusTf)) state.prefs.focusTf = TF_IDS.includes("1D") ? "1D" : (TF_IDS[0] || "1D");
+    if (!TF_IDS.includes(state.prefs.focusTf) && state.prefs.focusTf !== "BEST") state.prefs.focusTf = TF_IDS.includes("1D") ? "1D" : (TF_IDS[0] || "1D");
     document.getElementById("bt-alloc").value = state.alloc;
     document.getElementById("m-tf").innerHTML = TFS.map(t => `<option value="${t.id}">${t.label}</option>`).join("");
     const allTk = [...new Set([...(D.screener || []).map(r => r.t), ...(D.universe || []).map(u => u.t)])].sort();
@@ -2680,7 +2909,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
 
   // ---------------- Routing ----------------
   function switchPage(page) {
-    if (!["screener","backtest","universe","trades","guide"].includes(page)) page = "screener";
+    if (!["screener","backtest","universe","trades","guide","changelog"].includes(page)) page = "screener";
     state.page = page;
     document.querySelectorAll("nav.tabs button").forEach(b => b.classList.toggle("active", b.dataset.page === page));
     document.querySelectorAll("section.page").forEach(s => s.classList.toggle("active", s.id === "page-" + page));
@@ -2693,6 +2922,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     else if (state.page === "universe") renderUniverse();
     else if (state.page === "trades") renderTrades();
     else if (state.page === "guide") renderGuideSim();
+    else if (state.page === "changelog") renderChangelog();
   }
 
   // ---------------- Health Pill & Diagnostics Modal (Quiet Header Only!) ----------------
@@ -2709,9 +2939,11 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     const map = {};
     for (const p of parts) map[p.type] = p.value;
     const mins = parseInt(map.hour, 10) * 60 + parseInt(map.minute, 10);
+    const isoDate = `${map.year}-${map.month}-${map.day}`;
+    const holName = (META.holidays && META.holidays[isoDate]) || "";
     const isWknd = map.weekday === "Sat" || map.weekday === "Sun";
-    const isOpen = !isWknd && mins >= (9 * 60 + 15) && mins <= (15 * 60 + 45);
-    return { isWknd, isOpen, mins, label: isWknd ? "WEEKEND" : (isOpen ? "OPEN" : "CLOSED") };
+    const isOpen = !isWknd && !holName && mins >= (9 * 60 + 15) && mins <= (15 * 60 + 45);
+    return { isWknd, holName, isOpen, mins, label: holName ? `HOLIDAY (${holName})` : (isWknd ? "WEEKEND" : (isOpen ? "OPEN" : "CLOSED")) };
   }
   function fmtAge(dt) {
     if (!dt || isNaN(dt)) return "—";
@@ -2846,12 +3078,22 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     });
   }
 
+  function focusTfForRow(r, fTf) {
+    if (fTf !== "BEST") return fTf;
+    const b = bestTfInfo(r);
+    if (b && r.tf && r.tf[b.id]) return b.id;
+    if (r.tf && r.tf["1D"]) return "1D";
+    return TF_IDS.find(id => r.tf && r.tf[id]) || "1D";
+  }
+  const focusTfLabel = fTf => fTf === "BEST" ? "Best TF" : fTf;
+
   function renderScreenerKpis() {
     const ps = portfolioStats(state.trades);
     const fTf = state.prefs.focusTf;
     let buys = 0, sells = 0, newB = 0, newS = 0;
     for (const r of (D.screener || [])) {
-      const t = evalTf(r.tf && r.tf[fTf]);
+      const rTf = focusTfForRow(r, fTf);
+      const t = evalTf(r.tf && r.tf[rTf]);
       if (!t) continue;
       if (t.s === "B") buys++; if (t.s === "S") sells++;
       if (t.ns === "B") newB++; if (t.ns === "S") newS++;
@@ -2863,7 +3105,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
       <div class="kpi"><div class="kpi-label">Unrealized P&amp;L</div><div class="kpi-val ${clsPnL(ps.unrealized)}">${inr(ps.unrealized, true)}</div><div class="kpi-sub">${ps.openCount} open · Cap ${inr(ps.openInvested)}</div></div>
       <div class="kpi"><div class="kpi-label">Win Rate</div><div class="kpi-val">${ps.wr != null ? ps.wr.toFixed(1) + "%" : "—"}</div><div class="kpi-sub">${ps.wins}/${ps.closedCount} closed winners</div></div>
       <div class="kpi"><div class="kpi-label">Open Positions</div><div class="kpi-val">${ps.openCount}</div><div class="kpi-sub">Persisted locally</div></div>
-      <div class="kpi"><div class="kpi-label">Signals (${esc(fTf)} · ≥${state.scoreCfg.minBuy}/≥${state.scoreCfg.minSell})</div><div class="kpi-val"><span class="pos">${buys}</span> / <span class="neg">${sells}</span></div><div class="kpi-sub">NEW: <span class="pos">${newB} B</span> · <span class="neg">${newS} S</span></div></div>
+      <div class="kpi"><div class="kpi-label">Signals (${esc(focusTfLabel(fTf))} · ≥${state.scoreCfg.minBuy}/≥${state.scoreCfg.minSell})</div><div class="kpi-val"><span class="pos">${buys}</span> / <span class="neg">${sells}</span></div><div class="kpi-sub">NEW: <span class="pos">${newB} B</span> · <span class="neg">${newS} S</span></div></div>
     `;
   }
 
@@ -2871,7 +3113,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     const fTf = state.prefs.focusTf, all = D.screener || [], curSig = state.sc.sig;
     let newB = 0, newS = 0, conf4 = 0, qBuy = 0, exitW = 0;
     for (const r of all) {
-      const t = evalTf(r.tf && r.tf[fTf]);
+      const t = evalTf(r.tf && r.tf[focusTfForRow(r, fTf)]);
       if (t && t.ns === "B") newB++;
       if (t && t.ns === "S") newS++;
       if (buyConfluenceCount(r) >= 4) conf4++;
@@ -2895,7 +3137,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     }).join("");
     document.getElementById("sc-insights").innerHTML = `
       <div class="insight-card">
-        <div class="insight-title"><span>Quick Action Insights (${esc(fTf)})</span><span class="muted" style="font-weight:400;text-transform:none;">Click to filter</span></div>
+        <div class="insight-title"><span>Quick Action Insights (${esc(focusTfLabel(fTf))})</span><span class="muted" style="font-weight:400;text-transform:none;">Click to filter</span></div>
         <div class="action-chips">
           ${chip("NB", "Fresh BUY", newB, "pos", "New transition")}
           ${chip("CONF4", "Confluence ≥4/7", conf4, "pos", "Multi-TF aligned")}
@@ -2920,9 +3162,13 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     renderTileGroup("sc-cap-tiles", "Cap", [
       { v: "", l: "All" }, { v: "LARGE", l: "Large" }, { v: "MID", l: "Mid" }, { v: "SMALL", l: "Small" },
     ], state.sc.cap, "data-sc-cap");
-    renderTileGroup("sc-tf-tiles", "Focus TF", TFS.map(t => ({ v: t.id, l: t.label, tip: t.note })), state.prefs.focusTf, "data-sc-tf");
+    renderTileGroup("sc-tf-tiles", "Focus TF", [
+      { v: "BEST", l: "★ Best TF", cls: "t-buy", tip: "Per-stock highest-return 6M backtest timeframe (falls back to 1D if unavailable)" },
+      ...TFS.map(t => ({ v: t.id, l: t.label, tip: t.note })),
+    ], state.prefs.focusTf, "data-sc-tf");
     renderTileGroup("sc-sig-tiles", "Signal", [
       { v: "", l: "All" },
+      { v: "WL", l: "★ Watchlist", cls: "t-warn", c: state.watchlist.size },
       { v: "B", l: "BUY", cls: "t-buy" },
       { v: "S", l: "SELL", cls: "t-sell" },
       { v: "NB", l: "NEW BUY", cls: "t-buy" },
@@ -2960,8 +3206,9 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
       if (sec && r.sec !== sec) return false;
       if (cap && r.cap !== cap) return false;
       if (sigF) {
-        const tf = evalTf(r.tf && r.tf[fTf]);
+        const tf = evalTf(r.tf && r.tf[focusTfForRow(r, fTf)]);
         if (sigF === "TR") return tradesForTicker(r.t).length > 0;
+        if (sigF === "WL") return state.watchlist.has(r.t);
         if (sigF === "CONF4") return buyConfluenceCount(r) >= 4;
         if (sigF === "EXITW") return isExitWatchTicker(r);
         if (sigF === "QBUY") return !!(tf && tf.s === "B" && (r.sc ?? 0) >= 65 && r.g);
@@ -2978,7 +3225,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     const sKey = state.sc.sort, dir = state.sc.dir === "d" ? -1 : 1;
     const sigRank = c => c === "B" ? 0 : c === "S" ? 1 : c === "N" ? 2 : 3;
     rows.sort((a, b) => {
-      const ta = evalTf(a.tf && a.tf[fTf]) || {}, tb = evalTf(b.tf && b.tf[fTf]) || {};
+      const ta = evalTf(a.tf && a.tf[focusTfForRow(a, fTf)]) || {}, tb = evalTf(b.tf && b.tf[focusTfForRow(b, fTf)]) || {};
       let x, y;
       if (sKey === "t") { x = a.t; y = b.t; }
       else if (sKey === "c") { x = a.c ?? -1; y = b.c ?? -1; }
@@ -3017,11 +3264,11 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
         <th class="right sortable" data-sc-sort="c">Close${sortArrow("c")}</th>
         <th class="right sortable" data-sc-sort="p">Chg%${sortArrow("p")}</th>
         <th class="grp-l sortable" data-sc-sort="best">Best TF${sortArrow("best")}</th>
-        <th class="sortable" data-sc-sort="sig">${esc(fTf)} Signal${sortArrow("sig")}</th>
+        <th class="sortable" data-sc-sort="sig">${esc(focusTfLabel(fTf))} Signal${sortArrow("sig")}</th>
         <th class="sortable" data-sc-sort="bs">Buy${sortArrow("bs")}</th>
         <th class="sortable" data-sc-sort="ss">Sell${sortArrow("ss")}</th>
         <th class="sortable" data-sc-sort="bc">Bars${sortArrow("bc")}</th>
-        <th>History (${esc(fTf)})</th>
+        <th>History (${esc(focusTfLabel(fTf))})</th>
         ${indTh}
         <th class="right sortable" data-sc-sort="pnl">Trade P&amp;L${sortArrow("pnl")}</th>
       </tr></thead>`;
@@ -3035,7 +3282,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
         <th colspan="4" class="sticky-col left">Stock &amp; Active Trade</th>
         <th class="grp-l" title="Best 6M backtest timeframe + current signal">Best TF</th>
         ${tfGHeads}
-        <th colspan="2" class="grp-l">${esc(fTf)} Focus</th>
+        <th colspan="2" class="grp-l">${esc(focusTfLabel(fTf))} Focus</th>
         <th class="grp-l">My Trade</th>
       </tr>`;
       const sHead = `<tr>
@@ -3095,7 +3342,8 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     const staleIcon = (d1Bar && cohort1d && d1Bar < cohort1d) ? `<span class="stale-dot" title="Stale 1D bar ${esc(d1Bar)} vs ${esc(cohort1d)}">⚠</span>` : "";
     const conf = buyConfluenceCount(r);
     const confPill = conf >= 4 ? `<span class="muted" style="font-size:9.5px;margin-left:3px;" title="${conf}/7 TFs aligned BUY"><b class="pos">${conf}/7</b></span>` : "";
-    return `<td class="left sticky-col"><div class="tk-wrap"><button class="exp-btn" data-exp-sc="${esc(r.t)}" title="Expand indicators & trade controls">${isExp ? "▾" : "▸"}</button><div><div class="tk-name">${esc(r.t)} ${capPill}${staleIcon}${confPill}</div><div class="tk-sub" title="${esc((r.n || "") + (r.sec ? " · " + r.sec : ""))}">${esc(r.sec || r.n || "")}</div></div></div></td>`;
+    const isWl = state.watchlist.has(r.t);
+    return `<td class="left sticky-col"><div class="tk-wrap"><button class="exp-btn" data-exp-sc="${esc(r.t)}" title="Expand indicators & trade controls">${isExp ? "▾" : "▸"}</button><button type="button" class="star-btn ${isWl ? "on" : ""}" data-wl-toggle="${esc(r.t)}" title="${isWl ? "Remove from Watchlist" : "Add to Watchlist"}">${isWl ? "★" : "☆"}</button><div><div class="tk-name">${esc(r.t)} ${capPill}${staleIcon}${confPill}</div><div class="tk-sub" title="${esc((r.n || "") + (r.sec ? " · " + r.sec : ""))}">${esc(r.sec || r.n || "")}</div></div></div></td>`;
   }
   function tradeToggleCell(r) {
     const list = tradesForTicker(r.t);
@@ -3113,23 +3361,26 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
   function buildMatrixRow(r, fTf) {
     const isExp = state.expandedSc.has(r.t);
     const hasOpen = tradesForTicker(r.t).some(t => !t.isExited);
-    const ft = evalTf(r.tf && r.tf[fTf]);
+    const rTf = focusTfForRow(r, fTf);
+    const ft = evalTf(r.tf && r.tf[rTf]);
     const chg = ft && ft.p != null ? ft.p : r.p;
     const bs = ft ? `<span class="pos">${ft.bs}</span>/<span class="neg">${ft.ss}</span>` : "—";
     const age = ft && ft.bc != null ? `${ft.bc}b` : "—";
+    const fTip = fTf === "BEST" ? ` title="Resolved Best TF: ${esc(rTf)}"` : "";
     let html = `<tr class="data-row ${hasOpen ? "has-open" : ""}">
       ${tickerMetaCell(r, isExp)}${tradeToggleCell(r)}
       <td class="right mono">${num(r.c)}</td><td class="right mono ${clsPnL(chg)}">${pct(chg)}</td>
       ${bestTfCell(r)}
       ${TFS.map(t => compactTfCell(r.tf && r.tf[t.id], t.id)).join("")}
-      <td class="grp-l mono">${bs}</td><td class="mono dim">${age}</td>
+      <td class="grp-l mono"${fTip}>${bs}${fTf === "BEST" ? `<div class="muted" style="font-size:9px;">${esc(rTf)}</div>` : ""}</td><td class="mono dim">${age}</td>
       ${tradePnlCell(r)}</tr>`;
     if (isExp) html += buildScreenerDetailRow(r, 8 + TFS.length);
     return html;
   }
   function buildIndicatorRow(r, fTf) {
     const isExp = state.expandedSc.has(r.t);
-    const tf = evalTf(r.tf && r.tf[fTf]);
+    const rTf = focusTfForRow(r, fTf);
+    const tf = evalTf(r.tf && r.tf[rTf]);
     const hasOpen = tradesForTicker(r.t).some(t => !t.isExited);
     const chg = tf && tf.p != null ? tf.p : r.p;
     const histBadges = tf && tf.h ? tf.h.map(h => `<span class="sig-pill ${sigClass(h[0])}" title="B:${h[1]} S:${h[2]} ${esc(h[3]||"")}">${esc(h[0]||"·")}</span>`).join(" ") : "—";
@@ -3148,7 +3399,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
       ${tickerMetaCell(r, isExp)}${tradeToggleCell(r)}
       <td class="right mono">${num(r.c)}</td><td class="right mono ${clsPnL(chg)}">${pct(chg)}</td>
       ${bestTfCell(r)}
-      <td>${tf ? `<span class="sig-pill ${sigClass(tf.s)}">${esc(sigText(tf.s))}</span>${newB}` : "—"}</td>
+      <td>${tf ? `<span class="sig-pill ${sigClass(tf.s)}">${esc(sigText(tf.s))}</span>${newB}${fTf === "BEST" ? `<div class="muted" style="font-size:9px;margin-top:1px;">${esc(rTf)}</div>` : ""}` : "—"}</td>
       <td class="mono pos">${tf ? tf.bs : "—"}</td><td class="mono neg">${tf ? tf.ss : "—"}</td>
       <td class="mono dim">${tf && tf.bc != null ? tf.bc : "—"}</td><td>${histBadges}</td>
       ${indCells}${tradePnlCell(r)}</tr>`;
@@ -3178,6 +3429,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
           <div class="field"><label>Capital (₹)</label><input type="number" step="100" class="mono" data-tf-id="${esc(active.id)}" data-field="_cap" value="${Math.round(c.invested)}"></div>
           <div class="field"><label>Stop Loss (₹)</label><input type="number" step="0.01" min="0" class="mono" placeholder="Optional" data-tf-id="${esc(active.id)}" data-field="stopLoss" value="${esc(active.stopLoss ?? "")}"></div>
           <div class="field"><label>Target (₹)</label><input type="number" step="0.01" min="0" class="mono" placeholder="Optional" data-tf-id="${esc(active.id)}" data-field="targetPrice" value="${esc(active.targetPrice ?? "")}"></div>
+          ${c.sl != null && Math.abs(c.entry - c.sl) > 0 ? `<div class="field"><label>Risk-Sized Qty (1% of ${inr(state.alloc)})</label><input type="text" class="mono" readonly value="${Math.max(1, Math.floor((state.alloc * 0.01) / Math.abs(c.entry - c.sl)))} sh (risk ${inr(state.alloc * 0.01)})"></div>` : ""}
           <div class="field"><label>Exit Toggle</label><label class="trade-toggle" style="padding:5px 0;"><span class="switch"><input type="checkbox" data-tf-id="${esc(active.id)}" data-field="isExited" ${active.isExited ? "checked" : ""}><span class="slider"></span></span><span class="dim">${active.isExited ? "Exited" : "Open"}</span></label></div>
           ${active.isExited ? `
             <div class="field"><label>Exit Price (₹)</label><input type="number" step="0.01" class="mono" data-tf-id="${esc(active.id)}" data-field="exitPrice" value="${esc(active.exitPrice ?? r.c ?? active.entryPrice)}"></div>
@@ -3209,19 +3461,31 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
 
   // ---------------- PAGE 2: BACKTEST (6M) + STOP-LOSS SIMULATOR ----------------
   function btRowFromArr(ticker, tfId, arr, bestTf, bestNet) {
-    const [n, w, gp, gl, dd, netPct, openFlag, avgBars] = arr;
+    const [n, w, gp, gl, dd, origNetPct, openFlag, avgBars] = arr;
+    const costPct = Number(state.btSl.costPct) || 0;
+    const closedN = Math.max(0, n - (openFlag ? 1 : 0));
+    const costDragPct = closedN * costPct;
+    const netPct = origNetPct - costDragPct;
     const wr = n > 0 ? (w / n) * 100 : 0;
     const pf = gl > 0 ? gp / gl : (gp > 0 ? Infinity : null);
     const uni = UNI_MAP.get(ticker) || LIVE_MAP.get(ticker) || {};
-    return { ticker, name: uni.n || "", sec: uni.sec || "", cap: uni.cap || "", tf: tfId, n, w, gp, gl, dd, netPct, netInr: state.alloc * (netPct / 100), wr, pf, openFlag, avgBars, bestTf, bestNet };
+    return { ticker, name: uni.n || "", sec: uni.sec || "", cap: uni.cap || "", tf: tfId, n, w, gp, gl, dd, netPct, origNetPct, costDragPct, netInr: state.alloc * (netPct / 100), wr, pf, openFlag, avgBars, bestTf, bestNet };
   }
   function bestTfForTicker(btMap) {
+    const costPct = Number(state.btSl.costPct) || 0;
     let bestTf = null, bestNet = -Infinity;
-    for (const id of TF_IDS) { const a = btMap && btMap[id]; if (!a || a[0] === 0) continue; if (a[5] > bestNet) { bestNet = a[5]; bestTf = id; } }
+    for (const id of TF_IDS) {
+      const a = btMap && btMap[id]; if (!a || a[0] === 0) continue;
+      const adj = a[5] - Math.max(0, a[0] - (a[6] ? 1 : 0)) * costPct;
+      if (adj > bestNet) { bestNet = adj; bestTf = id; }
+    }
     return { bestTf, bestNet: bestTf ? bestNet : null };
   }
 
   function renderBacktestTiles() {
+    renderTileGroup("bt-cost-tiles", "Cost/RT", [
+      { v: 0, l: "0%" }, { v: 0.1, l: "0.1%" }, { v: 0.15, l: "0.15%" }, { v: 0.2, l: "0.2%" }, { v: 0.25, l: "0.25%" }, { v: 0.35, l: "0.35%" }, { v: 0.5, l: "0.5%" },
+    ], state.btSl.costPct, "data-bt-cost");
     renderTileGroup("bt-sl-tiles", "Fixed SL", [
       { v: 0, l: "Off" }, { v: 1, l: "1%" }, { v: 2, l: "2%" }, { v: 3, l: "3%" }, { v: 5, l: "5%" }, { v: 8, l: "8%" },
     ], state.btSl.fixedSl, "data-bt-sl");
@@ -3272,8 +3536,9 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     });
     let bestOverallTf = "—", bestOverallPnl = -Infinity;
     document.getElementById("bt-tf-strip").innerHTML = TFS.map(tdef => {
-      let totN = 0, totW = 0, totGp = 0, totGl = 0, totNetPct = 0;
-      for (const t of baseTickers) { const a = btObj[t] && btObj[t][tdef.id]; if (!a) continue; totN += a[0]; totW += a[1]; totGp += a[2]; totGl += a[3]; totNetPct += a[5]; }
+      let totN = 0, totW = 0, totGp = 0, totGl = 0, totNetPct = 0, totClosed = 0;
+      for (const t of baseTickers) { const a = btObj[t] && btObj[t][tdef.id]; if (!a) continue; totN += a[0]; totW += a[1]; totGp += a[2]; totGl += a[3]; totNetPct += a[5]; totClosed += Math.max(0, a[0] - (a[6] ? 1 : 0)); }
+      totNetPct -= totClosed * (Number(state.btSl.costPct) || 0);
       const totPnl = state.alloc * (totNetPct / 100), wr = totN > 0 ? (totW / totN) * 100 : 0;
       const pf = totGl > 0 ? (totGp / totGl).toFixed(2) : (totGp > 0 ? "∞" : "—");
       if (totN > 0 && totPnl > bestOverallPnl) { bestOverallPnl = totPnl; bestOverallTf = tdef.label; }
@@ -3404,8 +3669,9 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     const fixedSl = Number(slCfg.fixedSl) || 0;
     const minHold = parseInt(slCfg.minHold, 10) || 0;
     const cooldown = parseInt(slCfg.cooldown, 10) || 0;
-    const simActive = fixedSl > 0 || minHold > 0 || cooldown > 0;
-    let origEq = alloc, eq = alloc, peak = alloc, stoppedOut = 0, skipped = 0, skipRemaining = 0;
+    const costPct = Number(slCfg.costPct) || 0;
+    const simActive = fixedSl > 0 || minHold > 0 || cooldown > 0 || costPct > 0;
+    let origEq = alloc, eq = alloc, peak = alloc, stoppedOut = 0, skipped = 0, skipRemaining = 0, totCost = 0;
     const basePts = [{ eq: alloc, label: "Start" }], simPts = [{ eq: alloc, label: "Start" }];
 
     const rows = rawList.map((t, i) => {
@@ -3423,7 +3689,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
         effOutP = inP * (1 - fixedSl / 100);
         effReason = "SL"; stoppedOut++;
         if (cooldown > 0) skipRemaining = cooldown;
-      } else if (origReason === "SL" || origReason === "TSL") {
+      } else if (origReason === "SL" || origReason === "TSL" || origReason === "ATR_SL" || origReason === "ST_SL") {
         stoppedOut++;
         if (cooldown > 0) skipRemaining = cooldown;
       }
@@ -3431,19 +3697,22 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
       const units = inP > 0 ? alloc / inP : 0;
       const wholeQty = inP > 0 ? Math.floor(alloc / inP) : 0;
       const exitVal = inP > 0 ? alloc * (effOutP / inP) : alloc;
-      const pnl = isSkipped ? 0 : (exitVal - alloc);
-      const pnlPct = isSkipped ? 0 : (inP > 0 ? ((effOutP / inP) - 1) * 100 : 0);
+      const grossPnl = isSkipped ? 0 : (exitVal - alloc);
+      const tradeCost = (!isSkipped && !openFlag && costPct > 0) ? alloc * (costPct / 100) : 0;
+      totCost += tradeCost;
+      const pnl = grossPnl - tradeCost;
+      const pnlPct = isSkipped ? 0 : (inP > 0 ? ((effOutP / inP) - 1) * 100 - (!openFlag ? costPct : 0) : 0);
       if (!isSkipped) { eq += pnl; if (eq > peak) peak = eq; simPts.push({ eq, label: `#${i + 1} ${outTs}` }); }
       const ddPct = peak > 0 ? Math.min(100, ((peak - eq) / peak) * 100) : 0;
       return {
         idx: i + 1, inTs, outTs, inP, outP: effOutP, origOutP: outP, inBs, inSs, outBs, outSs, bars,
         openFlag: !!openFlag, inInds: inInds || [], outInds: outInds || [], inRsi, outRsi, inAdx, outAdx,
         exitReason: isSkipped ? skipWhy : effReason, isSkipped,
-        amtUsed: alloc, units, wholeQty, exitVal, pnl, pnlPct, origPnl, origPnlPct, cumEq: eq, ddPct,
+        amtUsed: alloc, units, wholeQty, exitVal, tradeCost, pnl, pnlPct, origPnl, origPnlPct, cumEq: eq, ddPct,
         dur: fmtHoldDuration(inTs, outTs),
       };
     });
-    return { rows, simActive, stoppedOut, skipped, origNet: origEq - alloc, simNet: eq - alloc, basePts, simPts };
+    return { rows, simActive, stoppedOut, skipped, totCost, origNet: origEq - alloc, simNet: eq - alloc, basePts, simPts };
   }
   function indSummaryTitle(inds, rsi, adx) {
     if (!inds || !inds.length) return "";
@@ -3561,9 +3830,10 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
         <div class="bt-mini-kpi"><div class="l">Active (W/L)</div><div class="v">${activeRows.length} <span class="muted" style="font-size:10.5px;">(${wins.length}/${losses.length})</span></div></div>
         <div class="bt-mini-kpi"><div class="l">Win Rate</div><div class="v ${wr >= 50 ? "pos" : "neg"}">${wr.toFixed(1)}%</div></div>
         <div class="bt-mini-kpi"><div class="l">Stopped / Skipped</div><div class="v warn">${sim.stoppedOut} / ${sim.skipped}</div></div>
+        <div class="bt-mini-kpi"><div class="l">Est. Costs (${state.btSl.costPct}%)</div><div class="v neg">-${inr(sim.totCost)}</div></div>
         <div class="bt-mini-kpi"><div class="l">Best / Worst</div><div class="v" style="font-size:11.5px;"><span class="pos">${inr(bestTr.pnl, true)}</span> / <span class="neg">${inr(worstTr.pnl, true)}</span></div></div>
-        ${sim.simActive ? `<div class="bt-mini-kpi"><div class="l">Signal-Only P&amp;L</div><div class="v ${clsPnL(sim.origNet)}">${inr(sim.origNet, true)}</div></div>` : ""}
-        <div class="bt-mini-kpi"><div class="l">${sim.simActive ? "With SL P&amp;L" : "Net P&amp;L"}</div><div class="v ${clsPnL(sim.simNet)}">${inr(sim.simNet, true)} <span style="font-size:10px;">(${pct((sim.simNet / state.alloc) * 100, 1)})</span></div></div>
+        ${sim.simActive ? `<div class="bt-mini-kpi"><div class="l">Raw Signal P&amp;L</div><div class="v ${clsPnL(sim.origNet)}">${inr(sim.origNet, true)}</div></div>` : ""}
+        <div class="bt-mini-kpi"><div class="l">${sim.simActive ? "Net (SL+Cost)" : "Net P&amp;L"}</div><div class="v ${clsPnL(sim.simNet)}">${inr(sim.simNet, true)} <span style="font-size:10px;">(${pct((sim.simNet / state.alloc) * 100, 1)})</span></div></div>
       </div>
       ${buildEquitySvg(sim.simPts, state.alloc, inModal ? 120 : 96, sim.simActive ? sim.basePts : null)}
       <div class="table-wrap" style="max-height:${inModal ? "58vh" : "500px"};overflow:auto;"><table class="ind-grid-table">${head}<tbody>${body || `<tr><td colspan="16" class="muted" style="padding:16px;">No trades match filter.</td></tr>`}</tbody></table></div>
@@ -3698,6 +3968,45 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     document.getElementById("tr-log-table").innerHTML = head + `<tbody>${body || `<tr><td colspan="13" class="muted" style="padding:24px;">No trades logged yet.</td></tr>`}</tbody>`;
   }
 
+  // ---------------- PAGE 6: CHANGELOG / UPDATES JOURNAL ----------------
+  const REPO_CHANGELOG = [
+    { date: "2026-12-24", cat: "perf", title: "Fast 30-Min Incremental Tail Fetch", body: "During intraday 30m scans (RUN_MODE=scan), 30m now fetches only period='1d' (today's closed bars) and merges into the parquet cache; 1h fetches '2d'; and 1d skips redundant Yahoo downloads mid-session until after 15:35 IST close.", files: "main.py, .github/workflows/scan_30min.yml" },
+    { date: "2026-12-24", cat: "ops", title: "Backtest Backup Snapshots + 30-Day Artifact Archive", body: "Before Backtest_Scan.yml overwrites bt_summary.json / bt_trades, it saves timestamped copies of index.html & bt_summary.json into backups/ (retaining newest 5 in git) and uploads a 30-day GitHub Actions artifact.", files: ".github/workflows/Backtest_Scan.yml" },
+    { date: "2026-12-24", cat: "feat", title: "Cost/Slippage %, ATR(14) & Supertrend Trailing Stops + Risk Sizing", body: "Added round-trip Cost/RT % deduction across Page 2 KPIs, TF strip, summary table, and trade viewer; added SL_ATR_MULT (e.g. 2x ATR) and SL_USE_SUPERTREND trailing stops to main.py; added 1% risk-based position size helper inside Page 1 trade panel.", files: "main.py, index.html, .github/workflows/Backtest_Scan.yml" },
+    { date: "2026-12-24", cat: "ops", title: "NSE Market-Holiday Calendar & Watchlist / Multi-TF Telegram Rules", body: "Added nse_holidays.json (2026–2027) so scheduled scans skip cleanly on holidays (zero wasted Actions minutes or false overdue alerts). Added Page 1 ★ Watchlist (localStorage + Export watchlist.txt) and ALERT_RULE filtering (all | confluence | watchlist | best_tf) for Telegram.", files: "nse_holidays.json, main.py, index.html, .github/workflows/scan_30min.yml" },
+    { date: "2026-12-24", cat: "feat", title: "Updates Journal Page & Ops Runbook", body: "Added this changelog page documenting all repo improvements, personal localStorage engineering notes, cron-job.org exact-timing guide, and Tickers.txt cleanup command.", files: "main.py, index.html" },
+    { date: "2026-12-24", cat: "feat", title: "Tile-Based Filters, Uniform TF Cells, Live Score Steppers & How It Works Guide", body: "Removed top alert banners above data tables; replaced all filter dropdowns with clickable tile filters; unified all 7 timeframes to the compact pill+history format; added Min BUY/SELL score steppers with live recomputation; added Stop-Loss simulator + Page 5 SVG Guide.", files: "main.py, index.html, .github/workflows/Backtest_Scan.yml" },
+    { date: "2026-12-24", cat: "fix", title: "Scan Schedule Buffer, Cache Retention & Health Diagnostics Modal", body: "Shifted scan_30min.yml close run from 15:30 to 15:40 IST (past drop_open_bar's 15:35 cutoff), added +2 min bar-publish buffer, kept 3 newest caches, added structured health telemetry + throttled Telegram error alerts, and built clickable Diagnostics modal.", files: "main.py, index.html, .github/workflows/scan_30min.yml, .github/workflows/Backtest_Scan.yml" },
+    { date: "2026-12-22", cat: "feat", title: "Per-Trade Backtest Audit Files (bt_trades/<TICKER>.json) & Equity Curve", body: "Exported every individual backtest trade (timestamps, prices, scores, 8 entry/exit indicators, RSI/ADX, bars held) to lazy-loaded per-ticker JSON files with full-screen modal, indicator audit diff, SVG equity curve, and CSV export.", files: "main.py, index.html, bt_trades/, .github/workflows/Backtest_Scan.yml" },
+    { date: "2026-12-21", cat: "feat", title: "4-Page Multi-Timeframe Static Dashboard & Backtest Engine", body: "Transformed single-table screener into a dark-mode GitHub Pages SPA covering 7 timeframes (30m–1M), 6-month virtual portfolio backtest, 500-stock universe browser, and localStorage trade journal with JSON export/import.", files: "main.py, index.html" },
+  ];
+
+  function renderChangelog() {
+    renderHealthHeader();
+    document.getElementById("cl-timeline").innerHTML = REPO_CHANGELOG.map(e => `
+      <div class="cl-entry c-${e.cat}">
+        <div class="cl-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="cl-badge ${e.cat}">${esc(e.cat)}</span>
+            <b>${esc(e.title)}</b>
+          </div>
+          <span class="mono muted" style="font-size:11px;">${esc(e.date)}</span>
+        </div>
+        <div class="dim" style="font-size:12px;">${esc(e.body)}</div>
+        <div class="cl-files">Files: ${esc(e.files)}</div>
+      </div>`).join("");
+
+    document.getElementById("cl-user-notes").innerHTML = state.clNotes.length
+      ? state.clNotes.map((n, i) => `<div class="cl-entry c-${esc(n.cat || "feat")}" style="padding:9px 11px;margin-bottom:6px;">
+          <div class="cl-head" style="margin-bottom:2px;">
+            <div><span class="cl-badge ${esc(n.cat || "feat")}">${esc(n.cat || "note")}</span> <b>${esc(n.title)}</b></div>
+            <div style="display:flex;gap:6px;align-items:center;"><span class="mono muted" style="font-size:10px;">${esc(n.date)}</span><button type="button" class="btn btn-sm btn-sell" data-cl-del="${i}">×</button></div>
+          </div>
+          <div class="dim" style="font-size:11.5px;">${esc(n.body)}</div>
+        </div>`).join("")
+      : `<div class="muted" style="font-size:11.5px;">No personal notes yet — add observations or config experiments above.</div>`;
+  }
+
   // ---------------- PAGE 5: INTERACTIVE GUIDE SIMULATOR ----------------
   function renderGuideSim() {
     renderHealthHeader();
@@ -3724,7 +4033,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     document.getElementById("modal-title").textContent = isEdit ? `Edit Trade — ${tr.ticker}` : "Log Manual Trade";
     document.getElementById("m-id").value = isEdit ? tr.id : "";
     document.getElementById("m-ticker").value = isEdit ? tr.ticker : defaultTicker;
-    document.getElementById("m-tf").value = isEdit ? (tr.tf || "1D") : state.prefs.focusTf;
+    document.getElementById("m-tf").value = isEdit ? (tr.tf || "1D") : (state.prefs.focusTf === "BEST" ? (defaultTicker && LIVE_MAP.has(defaultTicker) ? focusTfForRow(LIVE_MAP.get(defaultTicker), "BEST") : "1D") : state.prefs.focusTf);
     document.getElementById("m-side").value = isEdit ? (tr.side || "BUY") : "BUY";
     document.getElementById("m-edate").value = isEdit ? (tr.entryDate || todayStr()) : todayStr();
     const defPrice = isEdit ? tr.entryPrice : (defaultTicker ? (liveClose(defaultTicker) || "") : "");
@@ -3780,6 +4089,23 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     if (navigator.clipboard) navigator.clipboard.writeText(lines.join("\n")).then(() => alert("Diagnostic report copied."));
   });
   document.getElementById("bt-edge-btn").addEventListener("click", () => { state.bt.edgeOnly = !state.bt.edgeOnly; state.bt.page = 1; renderBacktest(); });
+  document.getElementById("sc-wl-export").addEventListener("click", () => {
+    if (!state.watchlist.size) { alert("Star some stocks on Page 1 first!"); return; }
+    const blob = new Blob([[...state.watchlist].sort().join("\n") + "\n"], { type: "text/plain" });
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "watchlist.txt"; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 500);
+  });
+  document.getElementById("cl-note-add").addEventListener("click", () => {
+    const title = document.getElementById("cl-note-title").value.trim();
+    const body = document.getElementById("cl-note-body").value.trim();
+    const cat = document.getElementById("cl-note-cat").value;
+    if (!title) { alert("Enter a title for the journal note."); return; }
+    state.clNotes.unshift({ date: todayStr(), cat, title, body });
+    saveClNotes();
+    document.getElementById("cl-note-title").value = "";
+    document.getElementById("cl-note-body").value = "";
+    renderChangelog();
+  });
 
   document.getElementById("modal-form").addEventListener("submit", e => {
     e.preventDefault();
@@ -3854,6 +4180,9 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     if ((m = el("[data-sc-sec]"))) { state.sc.sector = m.dataset.scSec; state.sc.page = 1; renderScreener(); return; }
     if ((m = el("[data-sc-breadth]"))) { state.prefs.focusTf = m.dataset.scBreadth; savePrefs(); state.sc.page = 1; renderScreener(); return; }
 
+    if ((m = el("[data-wl-toggle]"))) { const tk = m.dataset.wlToggle; if (state.watchlist.has(tk)) state.watchlist.delete(tk); else state.watchlist.add(tk); saveWatchlist(); renderScreener(); return; }
+    if ((m = el("[data-cl-del]"))) { const i = parseInt(m.dataset.clDel, 10); state.clNotes.splice(i, 1); saveClNotes(); renderChangelog(); return; }
+    if ((m = el("[data-bt-cost]"))) { state.btSl.costPct = Number(m.dataset.btCost) || 0; saveBtSl(); renderBacktest(); return; }
     if ((m = el("[data-bt-sl]"))) { state.btSl.fixedSl = Number(m.dataset.btSl) || 0; saveBtSl(); renderBacktest(); return; }
     if ((m = el("[data-bt-hold]"))) { state.btSl.minHold = parseInt(m.dataset.btHold, 10) || 0; saveBtSl(); renderBacktest(); return; }
     if ((m = el("[data-bt-cd]"))) { state.btSl.cooldown = parseInt(m.dataset.btCd, 10) || 0; saveBtSl(); renderBacktest(); return; }
@@ -3918,7 +4247,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     if ((m = el("[data-bttr-modal]"))) { const [tk, tf] = m.dataset.bttrModal.split("|"); state.btModal = { ticker: tk, tf }; document.getElementById("bt-modal-title").textContent = `Full Backtest Trade Log — ${tk} (${tf})`; document.getElementById("bt-modal-body").innerHTML = renderBtTradesPanel(tk, tf, true); document.getElementById("bt-trades-modal").classList.add("open"); return; }
     if ((m = el("[data-bttr-csv]"))) { const [tk, tf] = m.dataset.bttrCsv.split("|"); exportBtTradesCsv(tk, tf); return; }
     if ((m = el("[data-bttr-exp]"))) { const [tk, tf, i] = m.dataset.bttrExp.split("|"); const ui = getBtTradeUi(tk, tf), idx = parseInt(i, 10); if (ui.expRows.has(idx)) ui.expRows.delete(idx); else ui.expRows.add(idx); renderBacktest(); return; }
-    if ((m = el("[data-new-trade]"))) { const tk = m.dataset.newTrade; state.trades.push(newTradeObj(tk, state.prefs.focusTf, liveClose(tk))); state.expandedSc.add(tk); saveTrades(); renderScreener(); return; }
+    if ((m = el("[data-new-trade]"))) { const tk = m.dataset.newTrade; const r = LIVE_MAP.get(tk); state.trades.push(newTradeObj(tk, r ? focusTfForRow(r, state.prefs.focusTf) : "1D", liveClose(tk))); state.expandedSc.add(tk); saveTrades(); renderScreener(); return; }
     if ((m = el("[data-edit-trade]"))) { const tr = state.trades.find(t => t.id === m.dataset.editTrade); if (tr) openTradeModal(tr); return; }
     if ((m = el("[data-del-trade]"))) { const tr = state.trades.find(t => t.id === m.dataset.delTrade); if (tr && confirm(`Delete trade for ${tr.ticker}?`)) { state.trades = state.trades.filter(t => t.id !== tr.id); saveTrades(); renderActivePage(); } return; }
   });
@@ -3927,7 +4256,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     const tgl = e.target.closest("[data-tr-toggle]");
     if (tgl) {
       const tk = tgl.dataset.trToggle;
-      if (tgl.checked) { state.trades.push(newTradeObj(tk, state.prefs.focusTf, liveClose(tk))); state.expandedSc.add(tk); saveTrades(); }
+      if (tgl.checked) { const r = LIVE_MAP.get(tk); state.trades.push(newTradeObj(tk, r ? focusTfForRow(r, state.prefs.focusTf) : "1D", liveClose(tk))); state.expandedSc.add(tk); saveTrades(); }
       else {
         const active = state.trades.find(t => t.ticker === tk && !t.isExited);
         if (active && confirm(`Close active trade on ${tk} @ ₹${num(liveClose(tk))}?`)) {
@@ -3965,7 +4294,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
   renderHealthHeader();
   loadBtSummary();
   const h = (location.hash || "").replace("#", "");
-  switchPage(["screener","backtest","universe","trades","guide"].includes(h) ? h : "screener");
+  switchPage(["screener","backtest","universe","trades","guide","changelog"].includes(h) ? h : "screener");
 })();
 </script>
 </body>
@@ -4084,6 +4413,11 @@ def build_payload(
             "ind_reasons": IND_REASONS,
             "bt_trades_dir": "" if EMBED_BT_TRADES else BT_TRADES_DIR.name,
             "bt_trades_embedded": EMBED_BT_TRADES,
+            "holidays": load_nse_holidays(),
+            "alert_rule": ALERT_RULE,
+            "cost_pct": COST_PCT,
+            "sl_atr_mult": SL_ATR_MULT,
+            "sl_use_supertrend": SL_USE_SUPERTREND,
         },
         "screener": screener_rows,
         "backtest": backtest_map,
@@ -4097,6 +4431,15 @@ def build_payload(
 def main() -> None:
     t0 = time.time()
     _reset_health()
+
+    # Skip scheduled scans cleanly on NSE market holidays (saves Actions minutes & avoids false alerts)
+    if SKIP_HOLIDAY and RUN_MODE == "scan":
+        today_ist = datetime.now(timezone.utc).astimezone(IST).strftime("%Y-%m-%d")
+        hols = load_nse_holidays()
+        if today_ist in hols:
+            log.info("NSE market holiday (%s — %s) — skipping scan", today_ist, hols[today_ist])
+            return
+
     universe_rows, universe_lookup = load_universe()
     tickers = read_tickers()
     log.info(
@@ -4167,7 +4510,7 @@ def main() -> None:
         return
 
     # ---- scan outputs (RUN_MODE=scan | full)
-    notify(alert_results)
+    notify(alert_results, screener_rows=payload["screener"], bt_map=payload["backtest"])
 
     if RUN_MODE == "scan" and EMBED_BT_TRADES:
         # local file:// use: embed the latest stored backtest results into index.html
