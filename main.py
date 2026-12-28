@@ -116,6 +116,9 @@ MIN_BUY_SCORE = int(os.getenv("MIN_BUY_SCORE", "3") or 3)
 MIN_SELL_SCORE = int(os.getenv("MIN_SELL_SCORE", "2") or 2)
 # --- Fast incremental tail fetch, holiday calendar & alert filtering ---
 FAST_INTRADAY_TAIL = os.getenv("FAST_INTRADAY_TAIL", "1") != "0"
+FETCH_METALS = os.getenv("FETCH_METALS", "1") != "0"
+METALS_INDIA_DUTY_PCT = float(os.getenv("METALS_INDIA_DUTY_PCT", "15") or 15)
+METALS_INDIA_GST_PCT = float(os.getenv("METALS_INDIA_GST_PCT", "3") or 3)
 SKIP_HOLIDAY = os.getenv("SKIP_HOLIDAY", "1") == "1"
 HOLIDAYS_FILE = Path(os.getenv("HOLIDAYS_FILE", BASE_DIR / "nse_holidays.json"))
 WATCHLIST_FILE = Path(os.getenv("WATCHLIST_FILE", BASE_DIR / "watchlist.txt"))
@@ -1611,7 +1614,421 @@ def notify_health_errors(health: dict[str, Any]) -> None:
 
 
 # ----------------------------------------------------------------------------
-# 6. Build Payload & Generate 4-Page Static HTML Dashboard
+# 5b. Precious Metals (Gold & Silver) Macro & News Fetcher
+# ----------------------------------------------------------------------------
+_TROY_OZ_GRAMS = 31.1034768
+
+_FALLBACK_GOLD_NEWS: list[dict[str, str]] = [
+    {
+        "title": "Higher-for-Longer Fed Policy Pressures Non-Yielding Bullion",
+        "source": "Macro Briefing",
+        "date": "2026-12-27",
+        "cat": "Fed & Rates",
+        "sentiment": "bearish",
+        "summary": "Sticky inflation readings have kept rate-hike / extended-pause pricing elevated, pushing US Treasury yields and real rates higher — raising the opportunity cost of holding gold.",
+        "url": "",
+    },
+    {
+        "title": "US Dollar Index Near Multi-Month Highs Weighs on USD Spot Gold",
+        "source": "Macro Briefing",
+        "date": "2026-12-26",
+        "cat": "USD & Yields",
+        "sentiment": "bearish",
+        "summary": "DXY holding around the 106 level acts as a near-term headwind for COMEX gold in USD terms, though INR weakness cushions domestic Indian prices.",
+        "url": "",
+    },
+    {
+        "title": "Emerging-Market Central Banks Keep Diversifying Reserves into Gold",
+        "source": "World Gold Council",
+        "date": "2026-12-22",
+        "cat": "Central Banks",
+        "sentiment": "bullish",
+        "summary": "Persistent sovereign accumulation provides a structural floor below gold despite western ETF outflows and restrictive global monetary liquidity.",
+        "url": "",
+    },
+    {
+        "title": "India Customs Duty at 15% + 3% GST Supports Domestic Landed Premium",
+        "source": "India Policy",
+        "date": "2026-12-20",
+        "cat": "India / Policy",
+        "sentiment": "mixed",
+        "summary": "With 10% BCD + 5% AIDC customs duty and 3% GST, physical gold in India trades well above raw USD-to-INR spot. Pre-budget lobbying focuses on EGR clarifications and duty rationalization.",
+        "url": "",
+    },
+    {
+        "title": "Subdued VIX Signals Risk-On Equity Positioning Ahead of 2027",
+        "source": "Markets Desk",
+        "date": "2026-12-19",
+        "cat": "Geopolitics",
+        "sentiment": "neutral",
+        "summary": "Low equity volatility has reduced immediate safe-haven urgency, creating gradual consolidation phases that long-term accumulators often use to stagger entries.",
+        "url": "",
+    },
+]
+
+_FALLBACK_SILVER_NEWS: list[dict[str, str]] = [
+    {
+        "title": "Global Silver Headed for Sixth Consecutive Annual Supply Deficit",
+        "source": "Silver Institute",
+        "date": "2026-12-26",
+        "cat": "Industrial / Solar",
+        "sentiment": "bullish",
+        "summary": "Structural demand continues to outpace flat mine production (most silver is mined as a byproduct of copper, lead, and zinc), keeping multi-year physical tightness intact.",
+        "url": "",
+    },
+    {
+        "title": "Solar PV Thrifting Moderates Peak Silver Loading per Panel",
+        "source": "Industrial Metals",
+        "date": "2026-12-23",
+        "cat": "Industrial / Solar",
+        "sentiment": "mixed",
+        "summary": "Earlier 2026 price spikes pushed solar manufacturers to reduce silver paste per cell, cooling incremental growth even as total global solar capacity expands.",
+        "url": "",
+    },
+    {
+        "title": "Gold-to-Silver Ratio Rebounds to Mid-80s After Early-Year Compression",
+        "source": "Metals Strategy",
+        "date": "2026-12-24",
+        "cat": "USD & Yields",
+        "sentiment": "bullish",
+        "summary": "Silver fell harder than gold during the H2 tightening pullback, pushing GSR back into the mid-80s — historically a zone where silver looks relatively undervalued vs gold.",
+        "url": "",
+    },
+    {
+        "title": "Restrictive Global Yields & Strong USD Cap Speculative Silver Rally",
+        "source": "Macro Briefing",
+        "date": "2026-12-25",
+        "cat": "Fed & Rates",
+        "sentiment": "bearish",
+        "summary": "High real yields and global growth fears affect silver through both its monetary beta and industrial demand sensitivity, keeping volatility 2–3x higher than gold.",
+        "url": "",
+    },
+    {
+        "title": "India Silver Import Duty (15%) & 3% GST Elevate Retail Per-Kg Cost",
+        "source": "India Policy",
+        "date": "2026-12-20",
+        "cat": "India / Policy",
+        "sentiment": "mixed",
+        "summary": "Domestic silver prices reflect international spot converted at USD/INR plus 15% import duty and 3% GST, making liquid ETFs efficient for large core allocations.",
+        "url": "",
+    },
+]
+
+
+def _classify_metal_news(title: str, metal: str) -> tuple[str, str]:
+    t = title.lower()
+    if any(k in t for k in ("fed", "fomc", "rate", "powell", "inflation", "cpi", "pce", "ecb", "boe", "boj")):
+        cat = "Fed & Rates"
+    elif any(k in t for k in ("central bank", "reserve", "rbi", "pboc", "sovereign", "tonnes")):
+        cat = "Central Banks"
+    elif any(k in t for k in ("india", "rupee", "inr", "duty", "tariff", "gst", "budget", "mcx", "diwali", "wedding")):
+        cat = "India / Policy"
+    elif any(k in t for k in ("solar", "pv", "industrial", "deficit", "mine", "ev", "copper", "supply", "electronics")):
+        cat = "Industrial / Solar"
+    elif any(k in t for k in ("war", "tariff", "sanction", "geopolit", "middle east", "china", "safe-haven", "haven", "crisis")):
+        cat = "Geopolitics"
+    else:
+        cat = "USD & Yields"
+
+    bull_words = ("surge", "rally", "jump", "gain", "rise", "high", "bull", "deficit", "buy", "demand", "cut", "dovish", "support", "rebound", "inflow", "accumulate")
+    bear_words = ("drop", "fall", "plunge", "slide", "slump", "low", "bear", "hawkish", "hike", "selloff", "outflow", "pressure", "loss", "retreat", "thrift")
+    b = sum(1 for w in bull_words if w in t)
+    s = sum(1 for w in bear_words if w in t)
+    sent = "bullish" if b > s else ("bearish" if s > b else "neutral")
+    return cat, sent
+
+
+def _fetch_rss_news(query: str, metal: str, limit: int = 8) -> list[dict[str, str]]:
+    """Fetch recent headlines via Google News RSS using stdlib XML parsing."""
+    import xml.etree.ElementTree as ET
+    from email.utils import parsedate_to_datetime
+    from urllib.parse import quote_plus
+
+    url = f"https://news.google.com/rss/search?q={quote_plus(query)}&hl=en-US&gl=US&ceid=US:en"
+    items: list[dict[str, str]] = []
+    try:
+        resp = requests.get(url, timeout=8, headers={"User-Agent": "Mozilla/5.0 (compatible; SignalDashboard/1.0)"})
+        if resp.status_code != 200 or not resp.text:
+            return []
+        root = ET.fromstring(resp.text)
+        for el in root.findall("./channel/item")[:limit]:
+            raw_title = (el.findtext("title") or "").strip()
+            link = (el.findtext("link") or "").strip()
+            pub = (el.findtext("pubDate") or "").strip()
+            source = (el.findtext("source") or "News").strip()
+            if not raw_title:
+                continue
+            title = re.sub(r"\s+-\s+[^-]+$", "", raw_title).strip()
+            date_str = ""
+            if pub:
+                try:
+                    date_str = parsedate_to_datetime(pub).strftime("%Y-%m-%d")
+                except Exception:
+                    date_str = pub[:16]
+            cat, sent = _classify_metal_news(title, metal)
+            items.append({
+                "title": title,
+                "source": source,
+                "date": date_str,
+                "cat": cat,
+                "sentiment": sent,
+                "summary": "",
+                "url": link,
+            })
+    except Exception as exc:
+        log.warning("Metals RSS news fetch failed (%s): %s", metal, exc)
+    return items
+
+
+def _pct_change_n(s: pd.Series, bars: int) -> float | None:
+    if s is None or len(s) <= bars:
+        return None
+    cur = float(s.iloc[-1])
+    prev = float(s.iloc[-(bars + 1)])
+    if prev == 0 or math.isnan(cur) or math.isnan(prev):
+        return None
+    return round(((cur / prev) - 1.0) * 100.0, 2)
+
+
+def _downsample_series(df: pd.DataFrame, col: str = "Close", max_pts: int = 120) -> list[list[Any]]:
+    if df is None or df.empty:
+        return []
+    s = df[col].dropna()
+    if s.empty:
+        return []
+    step = max(1, math.ceil(len(s) / max_pts))
+    pts = []
+    idxs = list(range(0, len(s), step))
+    if idxs[-1] != len(s) - 1:
+        idxs.append(len(s) - 1)
+    for i in idxs:
+        ts = s.index[i]
+        d = ts.strftime("%Y-%m-%d") if hasattr(ts, "strftime") else str(ts)[:10]
+        pts.append([d, round(float(s.iloc[i]), 3)])
+    return pts
+
+
+def _metal_stats(df: pd.DataFrame | None, ticker: str, etf_df: pd.DataFrame | None = None, etf_ticker: str = "") -> dict[str, Any] | None:
+    if df is None or len(df) < 30:
+        return None
+    c = df["Close"].dropna()
+    if c.empty:
+        return None
+    price = float(c.iloc[-1])
+    prev = float(c.iloc[-2]) if len(c) >= 2 else price
+    tail_1y = df.iloc[-252:] if len(df) >= 252 else df
+    high_52w = float(tail_1y["High"].max())
+    low_52w = float(tail_1y["Low"].min())
+    dd_52w = round(((price / high_52w) - 1.0) * 100.0, 2) if high_52w > 0 else 0.0
+
+    s50 = float(c.rolling(50).mean().iloc[-1]) if len(c) >= 50 else None
+    s200 = float(c.rolling(200).mean().iloc[-1]) if len(c) >= 200 else None
+    e50 = float(ema(c, 50).iloc[-1]) if len(c) >= 50 else None
+    e200 = float(ema(c, 200).iloc[-1]) if len(c) >= 200 else None
+    rsi_s = pine_rsi(c, 14)
+    rsi14 = round(float(rsi_s.iloc[-1]), 1) if not rsi_s.empty and not math.isnan(float(rsi_s.iloc[-1])) else None
+    adx_val = None
+    try:
+        _, _, adx_s = pine_dmi(df, 14, 14)
+        v = float(adx_s.iloc[-1])
+        adx_val = round(v, 1) if not math.isnan(v) else None
+    except Exception:
+        pass
+    atr_pct = None
+    try:
+        tr = true_range(df, True)
+        atr14 = float(rma(tr, 14).iloc[-1])
+        if price > 0 and not math.isnan(atr14):
+            atr_pct = round((atr14 / price) * 100.0, 2)
+    except Exception:
+        pass
+    vol_30d = None
+    try:
+        rets = c.pct_change().dropna().iloc[-30:]
+        if len(rets) >= 15:
+            vol_30d = round(float(rets.std() * math.sqrt(252) * 100.0), 1)
+    except Exception:
+        pass
+
+    sig_obj: dict[str, Any] = {}
+    if len(df) >= 60:
+        try:
+            sig_df = compute_signals(df)
+            sm = compact_tf_summary(sig_df, "1D")
+            sig_obj = {"s": sm["s"], "bs": sm["bs"], "ss": sm["ss"], "ns": sm["ns"], "ts": sm["ts"]}
+        except Exception:
+            pass
+
+    etf_obj: dict[str, Any] = {}
+    if etf_df is not None and len(etf_df) >= 20:
+        ec = etf_df["Close"].dropna()
+        if not ec.empty:
+            ep = float(ec.iloc[-1])
+            echg = _pct_change_n(ec, 1)
+            ersi_s = pine_rsi(ec, 14)
+            ersi = round(float(ersi_s.iloc[-1]), 1) if not ersi_s.empty and not math.isnan(float(ersi_s.iloc[-1])) else None
+            es = ""
+            ebs = ess = None
+            if len(etf_df) >= 60:
+                try:
+                    esm = compact_tf_summary(compute_signals(etf_df), "1D")
+                    es, ebs, ess = esm["s"], esm["bs"], esm["ss"]
+                except Exception:
+                    pass
+            etf_obj = {"ticker": etf_ticker, "price": round(ep, 2), "chg_1d": echg, "s": es, "bs": ebs, "ss": ess, "rsi14": ersi}
+
+    return {
+        "ticker": ticker,
+        "price_usd": round(price, 3),
+        "prev_usd": round(prev, 3),
+        "chg_1d": _pct_change_n(c, 1),
+        "chg_1w": _pct_change_n(c, 5),
+        "chg_1m": _pct_change_n(c, 21),
+        "chg_3m": _pct_change_n(c, 63),
+        "chg_6m": _pct_change_n(c, 126),
+        "chg_1y": _pct_change_n(c, min(252, len(c) - 1)),
+        "high_52w": round(high_52w, 2),
+        "low_52w": round(low_52w, 2),
+        "dd_52w": dd_52w,
+        "sma50": round(s50, 2) if s50 is not None else None,
+        "sma200": round(s200, 2) if s200 is not None else None,
+        "ema50": round(e50, 2) if e50 is not None else None,
+        "ema200": round(e200, 2) if e200 is not None else None,
+        "rsi14": rsi14,
+        "adx14": adx_val,
+        "atr_pct": atr_pct,
+        "volatility_30d": vol_30d,
+        "signal": sig_obj,
+        "etf": etf_obj,
+        "history": _downsample_series(tail_1y, "Close", 120),
+    }
+
+
+def fetch_metals_data() -> dict[str, Any] | None:
+    """Fetch live Gold, Silver, Gold/Silver ratio, macro drivers, ETFs & news headlines."""
+    if not FETCH_METALS:
+        return None
+    t0 = time.time()
+    symbols = [
+        "GC=F", "SI=F", "INR=X", "DX-Y.NYB", "^TNX", "CL=F", "^GSPC", "^VIX", "^NSEI", "HG=F",
+        "GOLDBEES.NS", "SILVERBEES.NS",
+    ]
+    try:
+        raw = yf.download(
+            tickers=" ".join(symbols),
+            period="2y",
+            interval="1d",
+            group_by="ticker",
+            auto_adjust=True,
+            threads=True,
+            progress=False,
+        )
+    except Exception as exc:
+        log.warning("Metals yfinance download failed: %s", exc)
+        return None
+
+    frames: dict[str, pd.DataFrame] = {}
+    for sym in symbols:
+        df = _extract_ticker_df(raw, sym, single=(len(symbols) == 1))
+        if df is not None and not df.empty:
+            frames[sym] = df
+
+    gold_stats = _metal_stats(frames.get("GC=F"), "GC=F", frames.get("GOLDBEES.NS"), "GOLDBEES.NS")
+    silver_stats = _metal_stats(frames.get("SI=F"), "SI=F", frames.get("SILVERBEES.NS"), "SILVERBEES.NS")
+    if not gold_stats or not silver_stats:
+        log.warning("Metals fetch incomplete (gold=%s, silver=%s) — skipping metals update", bool(gold_stats), bool(silver_stats))
+        return None
+
+    def _macro_entry(sym: str, label: str, unit: str) -> dict[str, Any]:
+        df = frames.get(sym)
+        if df is None or df.empty:
+            return {"label": label, "ticker": sym, "price": None, "chg_1d": None, "chg_1m": None, "chg_3m": None, "unit": unit}
+        c = df["Close"].dropna()
+        return {
+            "label": label,
+            "ticker": sym,
+            "price": round(float(c.iloc[-1]), 3),
+            "chg_1d": _pct_change_n(c, 1),
+            "chg_1m": _pct_change_n(c, 21),
+            "chg_3m": _pct_change_n(c, 63),
+            "unit": unit,
+        }
+
+    # Gold / Silver Ratio aligned on common dates
+    gsr_cur = round(gold_stats["price_usd"] / silver_stats["price_usd"], 2) if silver_stats["price_usd"] > 0 else 0.0
+    gsr_hist: list[list[Any]] = []
+    gsr_avg = gsr_min = gsr_max = gsr_chg_1d = None
+    g_df, s_df = frames.get("GC=F"), frames.get("SI=F")
+    if g_df is not None and s_df is not None:
+        g_idx = g_df["Close"].copy()
+        s_idx = s_df["Close"].copy()
+        g_dt = pd.to_datetime(g_idx.index)
+        s_dt = pd.to_datetime(s_idx.index)
+        g_idx.index = (g_dt.tz_localize(None) if g_dt.tz is not None else g_dt).normalize()
+        s_idx.index = (s_dt.tz_localize(None) if s_dt.tz is not None else s_dt).normalize()
+        g_idx = g_idx[~g_idx.index.duplicated(keep="last")]
+        s_idx = s_idx[~s_idx.index.duplicated(keep="last")]
+        aligned = pd.concat([g_idx.rename("g"), s_idx.rename("s")], axis=1).dropna()
+        aligned = aligned[aligned["s"] > 0]
+        if not aligned.empty:
+            ratio_s = (aligned["g"] / aligned["s"]).iloc[-252:]
+            gsr_cur = round(float(ratio_s.iloc[-1]), 2)
+            gsr_avg = round(float(ratio_s.mean()), 2)
+            gsr_min = round(float(ratio_s.min()), 2)
+            gsr_max = round(float(ratio_s.max()), 2)
+            gsr_chg_1d = _pct_change_n(ratio_s, 1)
+            step = max(1, math.ceil(len(ratio_s) / 120))
+            idxs = list(range(0, len(ratio_s), step))
+            if idxs[-1] != len(ratio_s) - 1:
+                idxs.append(len(ratio_s) - 1)
+            gsr_hist = [[ratio_s.index[i].strftime("%Y-%m-%d"), round(float(ratio_s.iloc[i]), 2)] for i in idxs]
+
+    gold_news = _fetch_rss_news("gold price macro Fed central bank OR bullion", "gold", limit=8)
+    silver_news = _fetch_rss_news("silver price industrial solar deficit OR bullion", "silver", limit=8)
+    now_ist = datetime.now(timezone.utc).astimezone(IST).strftime("%Y-%m-%d %H:%M")
+
+    result = {
+        "updated_ist": now_ist,
+        "source": "live",
+        "troy_oz_g": _TROY_OZ_GRAMS,
+        "india_duty_pct": METALS_INDIA_DUTY_PCT,
+        "india_gst_pct": METALS_INDIA_GST_PCT,
+        "usd_inr": _macro_entry("INR=X", "USD / INR", "₹"),
+        "gsr": {
+            "current": gsr_cur,
+            "chg_1d": gsr_chg_1d,
+            "avg_1y": gsr_avg,
+            "min_1y": gsr_min,
+            "max_1y": gsr_max,
+            "history": gsr_hist,
+        },
+        "gold": gold_stats,
+        "silver": silver_stats,
+        "macro": {
+            "dxy": _macro_entry("DX-Y.NYB", "US Dollar Index (DXY)", ""),
+            "us10y": _macro_entry("^TNX", "US 10Y Treasury Yield", "%"),
+            "inr": _macro_entry("INR=X", "USD / INR", "₹"),
+            "crude": _macro_entry("CL=F", "WTI Crude Oil", "$"),
+            "spx": _macro_entry("^GSPC", "S&P 500", ""),
+            "vix": _macro_entry("^VIX", "CBOE VIX (Fear)", ""),
+            "nifty": _macro_entry("^NSEI", "NIFTY 50", ""),
+            "copper": _macro_entry("HG=F", "COMEX Copper", "$/lb"),
+        },
+        "news": {
+            "gold": gold_news if gold_news else _FALLBACK_GOLD_NEWS,
+            "silver": silver_news if silver_news else _FALLBACK_SILVER_NEWS,
+        },
+    }
+    log.info(
+        "Fetched metals data in %.1fs | Gold $%.1f | Silver $%.2f | GSR %.2f | USD/INR %.2f | News G:%d S:%d",
+        time.time() - t0, gold_stats["price_usd"], silver_stats["price_usd"], gsr_cur,
+        result["usd_inr"]["price"] or 0.0, len(result["news"]["gold"]), len(result["news"]["silver"]),
+    )
+    return result
+
+
+# ----------------------------------------------------------------------------
+# 6. Build Payload & Generate Static HTML Dashboard
 # ----------------------------------------------------------------------------
 def build_html(payload: dict[str, Any]) -> str:
     """Inject compact JSON payload into the 4-page dark-mode static HTML template."""
@@ -2093,15 +2510,36 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   }
   .star-btn:hover { color: #fcd34d; }
   .star-btn.on { color: #facc15; }
-  /* Balanced 2-col Changelog grid */
-  #cl-timeline {
-    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+  /* Pure vertical Updates Journal Timeline */
+  .cl-timeline-wrap {
+    position: relative; padding-left: 132px; display: flex; flex-direction: column; gap: 12px;
   }
+  .cl-timeline-wrap::before {
+    content: ""; position: absolute; left: 108px; top: 8px; bottom: 8px;
+    width: 2px; background: linear-gradient(180deg, var(--accent), rgba(34,48,75,.55));
+  }
+  .cl-item {
+    position: relative; display: block;
+  }
+  .cl-date-col {
+    position: absolute; left: -132px; top: 10px; width: 96px; text-align: right;
+    font-family: var(--font-mono); font-size: 11px; color: var(--text-dim); font-weight: 600;
+  }
+  .cl-dot {
+    position: absolute; left: -29px; top: 12px; width: 12px; height: 12px; border-radius: 50%;
+    background: var(--accent); border: 2px solid var(--bg); box-shadow: 0 0 0 2px rgba(56,189,248,.28);
+  }
+  .cl-dot.feat { background: var(--buy); box-shadow: 0 0 0 2px rgba(16,185,129,.28); }
+  .cl-dot.perf { background: var(--accent); box-shadow: 0 0 0 2px rgba(56,189,248,.28); }
+  .cl-dot.fix { background: var(--warn); box-shadow: 0 0 0 2px rgba(245,158,11,.28); }
+  .cl-dot.ops { background: #a855f7; box-shadow: 0 0 0 2px rgba(168,85,247,.28); }
   .cl-entry {
     background: var(--surface); border: 1px solid var(--border);
-    border-left: 3px solid var(--accent); border-radius: 8px;
-    padding: 9px 12px; margin-bottom: 0;
+    border-left: 3px solid var(--accent); border-radius: 9px;
+    padding: 11px 14px; margin-bottom: 0;
+    transition: border-color .15s ease;
   }
+  .cl-entry:hover { border-color: var(--border-bright); }
   .cl-entry.c-feat { border-left-color: var(--buy); }
   .cl-entry.c-perf { border-left-color: var(--accent); }
   .cl-entry.c-fix { border-left-color: var(--warn); }
@@ -2118,11 +2556,120 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   .cl-badge.perf { background: var(--accent-bg); color: var(--accent); border: 1px solid rgba(56,189,248,.4); }
   .cl-badge.fix { background: var(--warn-bg); color: #fcd34d; border: 1px solid rgba(245,158,11,.4); }
   .cl-badge.ops { background: rgba(168,85,247,.16); color: #d8b4fe; border: 1px solid rgba(168,85,247,.4); }
-  .cl-files { font-size: 11px; color: var(--text-muted); font-family: var(--font-mono); margin-top: 5px; }
-  pre.code-snip {
-    background: var(--bg); border: 1px solid var(--border); border-radius: 7px;
-    padding: 9px 11px; overflow-x: auto; font-family: var(--font-mono);
-    font-size: 11px; color: #cbd5e1; margin: 6px 0 0;
+  .cl-files { font-size: 11px; color: var(--text-muted); font-family: var(--font-mono); margin-top: 6px; }
+
+  /* Gold & Silver Accumulation Pages */
+  :root {
+    --gold: #f59e0b;
+    --gold-bright: #fbbf24;
+    --gold-bg: rgba(245, 158, 11, 0.13);
+    --gold-bd: rgba(245, 158, 11, 0.42);
+    --silver: #cbd5e1;
+    --silver-bright: #e2e8f0;
+    --silver-bg: rgba(203, 213, 225, 0.12);
+    --silver-bd: rgba(203, 213, 225, 0.38);
+  }
+  nav.tabs button[data-page="gold"].active {
+    background: var(--gold-bg); color: var(--gold-bright); border-color: var(--gold-bd);
+  }
+  nav.tabs button[data-page="silver"].active {
+    background: var(--silver-bg); color: var(--silver-bright); border-color: var(--silver-bd);
+  }
+  .metal-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+  .metal-dot.gold { background: var(--gold-bright); box-shadow: 0 0 6px rgba(251,191,36,.6); }
+  .metal-dot.silver { background: var(--silver); box-shadow: 0 0 6px rgba(203,213,225,.5); }
+  .metal-hero {
+    border-radius: 10px; padding: 13px 16px; margin-bottom: 8px;
+    border: 1px solid var(--border-bright);
+    display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+  }
+  .metal-hero.gold { background: linear-gradient(135deg, rgba(245,158,11,0.14), rgba(15,23,42,0.92)); border-color: var(--gold-bd); }
+  .metal-hero.silver { background: linear-gradient(135deg, rgba(148,163,184,0.16), rgba(15,23,42,0.92)); border-color: var(--silver-bd); }
+  .metal-hero h2 { margin: 0 0 3px; font-size: 18px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .verdict-box {
+    display: flex; flex-direction: column; align-items: flex-end; gap: 4px; text-align: right; min-width: 210px;
+  }
+  .verdict-pill {
+    font-size: 12px; font-weight: 800; padding: 4px 12px; border-radius: 99px; letter-spacing: .35px;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .verdict-pill.strong-buy { background: rgba(16,185,129,0.2); color: #34d399; border: 1px solid rgba(16,185,129,0.55); }
+  .verdict-pill.buy { background: var(--buy-bg); color: var(--buy); border: 1px solid var(--buy-bd); }
+  .verdict-pill.neutral { background: var(--warn-bg); color: #fcd34d; border: 1px solid rgba(245,158,11,0.45); }
+  .verdict-pill.wait { background: var(--sell-bg); color: #fda4af; border: 1px solid var(--sell-bd); }
+  .metal-split { display: grid; grid-template-columns: 1.05fr 1fr; gap: 8px; margin-bottom: 8px; align-items: stretch; }
+  .metal-prog-track {
+    height: 10px; border-radius: 99px; background: var(--bg); border: 1px solid var(--border);
+    overflow: hidden; margin: 6px 0 4px;
+  }
+  .metal-prog-fill { height: 100%; border-radius: 99px; transition: width .25s ease; }
+  .metal-prog-fill.gold { background: linear-gradient(90deg, #d97706, #fbbf24); }
+  .metal-prog-fill.silver { background: linear-gradient(90deg, #64748b, #e2e8f0); }
+  .metal-ans-grid {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; margin-top: 8px;
+  }
+  .metal-ans-card {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+  }
+  .metal-ans-card .l { font-size: 9.5px; color: var(--text-muted); text-transform: uppercase; letter-spacing: .4px; }
+  .metal-ans-card .v { font-size: 15px; font-weight: 800; font-family: var(--font-mono); margin-top: 2px; }
+  .metal-ans-card .s { font-size: 10.5px; color: var(--text-dim); margin-top: 2px; }
+  .macro-grid {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 7px;
+  }
+  .macro-card {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .macro-card.highlight { border-color: var(--gold-bd); }
+  .macro-card.highlight-silver { border-color: var(--silver-bd); }
+  .macro-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 10.5px; color: var(--text-dim); font-weight: 600; }
+  .macro-val { font-size: 16px; font-weight: 800; font-family: var(--font-mono); }
+  .macro-sub { font-size: 10px; color: var(--text-muted); display: flex; justify-content: space-between; gap: 4px; flex-wrap: wrap; }
+  .imp-badge {
+    font-size: 9px; font-weight: 800; padding: 1px 6px; border-radius: 99px; text-transform: uppercase; letter-spacing: .3px;
+  }
+  .imp-badge.tailwind, .imp-badge.bullish { background: var(--buy-bg); color: var(--buy); border: 1px solid var(--buy-bd); }
+  .imp-badge.headwind, .imp-badge.bearish { background: var(--sell-bg); color: #fda4af; border: 1px solid var(--sell-bd); }
+  .imp-badge.neutral, .imp-badge.mixed { background: var(--warn-bg); color: #fcd34d; border: 1px solid rgba(245,158,11,.4); }
+  .factor-row {
+    display: grid; grid-template-columns: 155px 1fr 120px 56px; gap: 8px; align-items: center;
+    padding: 5px 0; border-bottom: 1px solid rgba(34,48,75,.5); font-size: 11.5px;
+  }
+  .factor-row:last-child { border-bottom: none; }
+  .factor-bar-bg { height: 7px; border-radius: 99px; background: var(--bg); border: 1px solid rgba(34,48,75,.6); overflow: hidden; }
+  .factor-bar-fill { height: 100%; border-radius: 99px; }
+  .news-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .news-card {
+    background: var(--bg); border: 1px solid var(--border); border-left: 3px solid var(--border-bright);
+    border-radius: 8px; padding: 9px 11px; display: flex; flex-direction: column; gap: 4px;
+  }
+  .news-card.bullish { border-left-color: var(--buy); }
+  .news-card.bearish { border-left-color: var(--sell); }
+  .news-card.mixed, .news-card.neutral { border-left-color: var(--warn); }
+  .news-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 10px; color: var(--text-muted); }
+  .sugg-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 8px; }
+  .sugg-card {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px;
+  }
+  .sugg-card b { display: block; font-size: 12px; margin-bottom: 3px; }
+  .sugg-card div { font-size: 11.5px; color: var(--text-dim); }
+  .metal-src-pill {
+    font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 99px; text-transform: uppercase;
+  }
+  .metal-src-pill.live { background: var(--buy-bg); color: var(--buy); border: 1px solid var(--buy-bd); }
+  .metal-src-pill.snap { background: var(--warn-bg); color: #fcd34d; border: 1px solid rgba(245,158,11,.4); }
+  .preset-row { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; }
+  .gsr-zone-bar {
+    position: relative; height: 14px; border-radius: 99px; overflow: hidden;
+    display: flex; border: 1px solid var(--border); margin: 6px 0 4px;
+  }
+  .gsr-z-gold { background: rgba(245,158,11,.4); width: 35%; }
+  .gsr-z-mid { background: rgba(100,116,139,.35); width: 30%; }
+  .gsr-z-silver { background: rgba(16,185,129,.38); width: 35%; }
+  .gsr-pin {
+    position: absolute; top: -1px; bottom: -1px; width: 4px; border-radius: 2px;
+    background: #fff; box-shadow: 0 0 8px #fff;
   }
 
   /* Pager & Modals */
@@ -2164,17 +2711,26 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     .tf-strip { grid-template-columns: repeat(4, minmax(0, 1fr)); }
     .analytics-grid { grid-template-columns: 1fr 1fr; }
     .sim-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    #cl-timeline { grid-template-columns: 1fr; }
+    .macro-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .sugg-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
   @media (max-width: 900px) {
-    .insights-grid, .guide-grid, .analytics-grid { grid-template-columns: 1fr; }
+    .insights-grid, .guide-grid, .analytics-grid, .metal-split, .news-grid { grid-template-columns: 1fr; }
     .action-chips { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .metal-ans-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .factor-row { grid-template-columns: 120px 1fr 85px 46px; }
+    .verdict-box { align-items: flex-start; text-align: left; }
+    .cl-timeline-wrap { padding-left: 24px; }
+    .cl-timeline-wrap::before { left: 7px; }
+    .cl-date-col { position: static; width: auto; text-align: left; margin-bottom: 3px; }
+    .cl-dot { left: -22px; top: 22px; }
   }
   @media (max-width: 640px) {
     header.topbar { padding: 7px 10px; }
     main.container { padding: 8px 8px 18px; }
     .kpi-grid, .tf-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .action-chips { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .macro-grid, .sugg-grid, .metal-ans-grid { grid-template-columns: 1fr; }
     .kpi-val { font-size: 16px; }
     input.search { min-width: 130px; flex: 1; }
   }
@@ -2195,6 +2751,8 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
       <button data-page="screener" class="active">Live Screener</button>
       <button data-page="backtest">Backtest (6M)</button>
       <button data-page="universe">Universe <span class="tab-count" id="tab-uni-cnt">0</span></button>
+      <button data-page="gold"><span class="metal-dot gold"></span>Gold</button>
+      <button data-page="silver"><span class="metal-dot silver"></span>Silver</button>
       <button data-page="trades">Trade Journal <span class="tab-count" id="tab-open-cnt">0</span></button>
       <button data-page="guide">How It Works</button>
       <button data-page="changelog">Updates Journal</button>
@@ -2530,59 +3088,27 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
       </div>
     </div>
   </section>
-  <!-- ======================= PAGE 6: UPDATES JOURNAL ======================= -->
+  <!-- ======================= PAGE 6: GOLD ACCUMULATION ======================= -->
+  <section id="page-gold" class="page">
+    <div id="metal-root-gold"></div>
+  </section>
+
+  <!-- ======================= PAGE 7: SILVER ACCUMULATION ======================= -->
+  <section id="page-silver" class="page">
+    <div id="metal-root-silver"></div>
+  </section>
+
+  <!-- ======================= PAGE 8: UPDATES JOURNAL (HARDCODED TIMELINE) ======================= -->
   <section id="page-changelog" class="page">
     <div class="guide-hero">
-      <h2>Repository Updates &amp; Engineering Journal</h2>
-      <div class="dim" style="max-width:980px;">
-        A running changelog of architecture upgrades, fetch optimizations, backtest safeguards, UI refinements, and operational runbooks for the <b>Signal</b> NSE Screener repository.
-      </div>
-    </div>
-
-    <div class="guide-grid">
-      <div class="panel">
-        <h3>Add Personal Journal Note <span class="muted" style="font-weight:400;">Saved in localStorage</span></h3>
-        <div class="trade-form-grid" style="grid-template-columns:1fr 140px;margin-bottom:8px;">
-          <div class="field"><label>Title / Milestone</label><input id="cl-note-title" placeholder="e.g. Tested 2% SL on Midcap 150…"></div>
-          <div class="field"><label>Category</label>
-            <select id="cl-note-cat"><option value="feat">Feature</option><option value="perf">Perf</option><option value="fix">Fix</option><option value="ops">Ops</option></select>
-          </div>
-          <div class="field" style="grid-column:span 2;"><label>Notes / Findings</label><input id="cl-note-body" placeholder="Observation, config change, or follow-up action…"></div>
-        </div>
-        <button type="button" class="btn btn-primary btn-sm" id="cl-note-add">+ Add Entry</button>
-        <div id="cl-user-notes" style="margin-top:10px;"></div>
-      </div>
-
-      <div class="panel">
-        <h3>Ops Runbook — Cron Jitter, Cleanup &amp; Storage</h3>
-        <div style="font-size:12px;" class="dim">
-          <b style="color:var(--accent);">1. Eliminate GitHub Actions Cron Jitter (cron-job.org)</b><br>
-          Free GitHub Actions <code>schedule:</code> can lag 5–20 min at peak UTC hours. Use a free external trigger calling <code>workflow_dispatch</code> at <b>09:45, 10:15 … 15:40 IST</b>:
-          <pre class="code-snip">POST https://api.github.com/repos/&lt;OWNER&gt;/Signal/actions/workflows/scan_30min.yml/dispatches
-Authorization: Bearer &lt;FINE_GRAINED_PAT (actions:write)&gt;
-Content-Type: application/json
-
-{"ref":"main","inputs":{"full_refresh":false}}</pre>
-        </div>
-        <div style="font-size:12px;margin-top:10px;" class="dim">
-          <b style="color:#fcd34d;">2. Fix Windows NTFS Case Collision (<code>Tickers.txt</code> vs <code>tickers.txt</code>)</b><br>
-          Run once on Linux / GitHub Codespace / Git Bash (safe — keeps <code>Tickers.txt</code> intact):
-          <pre class="code-snip">git rm --cached tickers.txt &amp;&amp; git commit -m "Remove duplicate lowercase tickers.txt"</pre>
-        </div>
-        <div style="font-size:12px;margin-top:10px;" class="dim">
-          <b style="color:var(--buy);">3. Keep Main Repo History Lean</b><br>
-          <code>Backtest_Scan.yml</code> now keeps only the <b>5 newest</b> <code>backups/</code> files on-repo and archives 30 days of snapshots in GitHub Actions Artifacts. When <code>bt_trades/</code> grows large, optionally publish <code>bt_trades/</code> to a dedicated <code>gh-pages</code> branch or Release asset so daily commits stay tiny.
-        </div>
-        <div style="font-size:12px;margin-top:10px;" class="dim">
-          <b style="color:var(--text);">4. Telegram Alert Rules (Repo Variables)</b><br>
-          Set <code>ALERT_RULE</code> to <code>all</code> | <code>confluence</code> (with <code>ALERT_MIN_CONFLUENCE=4</code>) | <code>watchlist</code> (with <code>WATCHLIST_TICKERS=BEL.NS,INFY.NS</code> or commit <code>watchlist.txt</code>) | <code>best_tf</code>.
-        </div>
+      <h2>Repository Updates Timeline</h2>
+      <div class="dim" style="max-width:920px;">
+        Read-only chronological timeline of changes made directly to the <b>Signal</b> repository. Every update committed here is recorded in chronological order.
       </div>
     </div>
 
     <div class="panel">
-      <h3>Changelog Timeline</h3>
-      <div id="cl-timeline"></div>
+      <div class="cl-timeline-wrap" id="cl-timeline"></div>
     </div>
   </section>
 </main>
@@ -2676,7 +3202,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
   const LS_SCORE = "signal_score_cfg_v1";
   const LS_BTSL = "signal_bt_sl_v1";
   const LS_WL = "signal_watchlist_v1";
-  const LS_CLNOTES = "signal_cl_notes_v1";
+  const LS_METALS = "signal_metals_v1";
 
   const LIVE_MAP = new Map();
   for (const r of (D.screener || [])) LIVE_MAP.set(r.t, r);
@@ -2701,7 +3227,9 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     scoreCfg: loadScoreCfg(),
     btSl: loadBtSl(),
     watchlist: loadWatchlist(),
-    clNotes: loadClNotes(),
+    metalsCfg: loadMetalsCfg(),
+    metalsNewsCat: { gold: "All", silver: "All" },
+    metalsMounted: { gold: false, silver: false },
     expandedSc: new Set(),
     expandedBt: new Set(),
     selectedBtTf: {},
@@ -2755,10 +3283,20 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     try { const a = JSON.parse(localStorage.getItem(LS_WL) || "[]"); return new Set(Array.isArray(a) ? a : []); } catch { return new Set(); }
   }
   function saveWatchlist() { localStorage.setItem(LS_WL, JSON.stringify([...state.watchlist].sort())); }
-  function loadClNotes() {
-    try { const a = JSON.parse(localStorage.getItem(LS_CLNOTES) || "[]"); return Array.isArray(a) ? a : []; } catch { return []; }
+  function defaultMetalsCfg() {
+    return {
+      gold: { targetG: 1000, currentG: 0, avgPrice: "", sipInr: 25000, priceMode: "landed", customRate: "", dutyPct: 15, gstPct: 3 },
+      silver: { targetG: 1000, currentG: 0, avgPrice: "", sipInr: 10000, priceMode: "landed", customRate: "", dutyPct: 15, gstPct: 3 },
+    };
   }
-  function saveClNotes() { localStorage.setItem(LS_CLNOTES, JSON.stringify(state.clNotes)); }
+  function loadMetalsCfg() {
+    const def = defaultMetalsCfg();
+    try {
+      const p = JSON.parse(localStorage.getItem(LS_METALS) || "{}");
+      return { gold: { ...def.gold, ...(p.gold || {}) }, silver: { ...def.silver, ...(p.silver || {}) } };
+    } catch { return def; }
+  }
+  function saveMetalsCfg() { localStorage.setItem(LS_METALS, JSON.stringify(state.metalsCfg)); }
 
   // ---------------- Dynamic Signal Threshold Evaluator ----------------
   function scoreToSig(bs, ss) {
@@ -2909,7 +3447,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
 
   // ---------------- Routing ----------------
   function switchPage(page) {
-    if (!["screener","backtest","universe","trades","guide","changelog"].includes(page)) page = "screener";
+    if (!["screener","backtest","universe","gold","silver","trades","guide","changelog"].includes(page)) page = "screener";
     state.page = page;
     document.querySelectorAll("nav.tabs button").forEach(b => b.classList.toggle("active", b.dataset.page === page));
     document.querySelectorAll("section.page").forEach(s => s.classList.toggle("active", s.id === "page-" + page));
@@ -2920,6 +3458,8 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     if (state.page === "screener") renderScreener();
     else if (state.page === "backtest") renderBacktest();
     else if (state.page === "universe") renderUniverse();
+    else if (state.page === "gold") renderMetalPage("gold");
+    else if (state.page === "silver") renderMetalPage("silver");
     else if (state.page === "trades") renderTrades();
     else if (state.page === "guide") renderGuideSim();
     else if (state.page === "changelog") renderChangelog();
@@ -3968,43 +4508,646 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     document.getElementById("tr-log-table").innerHTML = head + `<tbody>${body || `<tr><td colspan="13" class="muted" style="padding:24px;">No trades logged yet.</td></tr>`}</tbody>`;
   }
 
-  // ---------------- PAGE 6: CHANGELOG / UPDATES JOURNAL ----------------
+  // ---------------- PAGES 6 & 7: GOLD & SILVER ACCUMULATION TERMINAL ----------------
+  const TROY_OZ_G = 31.1034768;
+  const DEFAULT_METALS = {
+    updated_ist: "2026-12-27 23:30",
+    source: "snapshot",
+    troy_oz_g: TROY_OZ_G,
+    india_duty_pct: 15,
+    india_gst_pct: 3,
+    usd_inr: { price: 92.88, chg_1d: 0.12, chg_1m: 0.85, chg_3m: 1.65, unit: "₹" },
+    gsr: {
+      current: 85.8, chg_1d: 0.42, avg_1y: 71.4, min_1y: 43.2, max_1y: 89.6,
+      history: [
+        ["2026-01-15", 48.5], ["2026-01-29", 43.2], ["2026-02-20", 52.8], ["2026-03-18", 59.4],
+        ["2026-04-15", 64.1], ["2026-05-15", 68.7], ["2026-06-15", 72.3], ["2026-07-15", 75.8],
+        ["2026-08-18", 78.9], ["2026-09-15", 81.2], ["2026-10-15", 84.5], ["2026-11-15", 87.1],
+        ["2026-12-05", 85.1], ["2026-12-27", 85.8],
+      ],
+    },
+    gold: {
+      ticker: "GC=F", price_usd: 3638.0, prev_usd: 3655.0, chg_1d: -0.47, chg_1w: -1.15, chg_1m: -4.2,
+      chg_3m: -8.6, chg_6m: -14.8, chg_1y: -6.4, high_52w: 5255.0, low_52w: 3510.0, dd_52w: -30.8,
+      sma50: 3860.0, sma200: 4180.0, ema50: 3840.0, ema200: 4140.0, rsi14: 37.8, adx14: 26.4,
+      atr_pct: 1.55, volatility_30d: 17.6,
+      signal: { s: "S", bs: 2, ss: 3, ns: "", ts: "2026-12-26" },
+      etf: { ticker: "GOLDBEES.NS", price: 103.5, chg_1d: -0.35, s: "N", bs: 2, ss: 2, rsi14: 40.2 },
+      history: [
+        ["2026-01-15", 4680], ["2026-01-29", 5255], ["2026-02-20", 4940], ["2026-03-18", 4720],
+        ["2026-04-15", 4580], ["2026-05-15", 4420], ["2026-06-15", 4270], ["2026-07-15", 4180],
+        ["2026-08-18", 4040], ["2026-09-15", 3960], ["2026-10-15", 3840], ["2026-11-15", 3745],
+        ["2026-12-05", 3690], ["2026-12-27", 3638],
+      ],
+    },
+    silver: {
+      ticker: "SI=F", price_usd: 42.4, prev_usd: 42.78, chg_1d: -0.89, chg_1w: -2.1, chg_1m: -6.8,
+      chg_3m: -13.9, chg_6m: -28.4, chg_1y: -21.5, high_52w: 121.65, low_52w: 39.8, dd_52w: -65.1,
+      sma50: 47.2, sma200: 59.5, ema50: 46.8, ema200: 58.1, rsi14: 33.4, adx14: 31.2,
+      atr_pct: 3.15, volatility_30d: 36.8,
+      signal: { s: "S", bs: 1, ss: 4, ns: "", ts: "2026-12-26" },
+      etf: { ticker: "SILVERBEES.NS", price: 132.4, chg_1d: -0.75, s: "S", bs: 1, ss: 3, rsi14: 35.6 },
+      history: [
+        ["2026-01-15", 96.5], ["2026-01-29", 121.65], ["2026-02-20", 93.6], ["2026-03-18", 79.4],
+        ["2026-04-15", 71.5], ["2026-05-15", 64.3], ["2026-06-15", 59.1], ["2026-07-15", 55.1],
+        ["2026-08-18", 51.2], ["2026-09-15", 48.8], ["2026-10-15", 45.4], ["2026-11-15", 43.0],
+        ["2026-12-05", 43.4], ["2026-12-27", 42.4],
+      ],
+    },
+    macro: {
+      dxy: { label: "US Dollar Index (DXY)", ticker: "DX-Y.NYB", price: 106.09, chg_1d: 0.14, chg_1m: 1.85, chg_3m: 3.4, unit: "" },
+      us10y: { label: "US 10Y Treasury Yield", ticker: "^TNX", price: 5.02, chg_1d: 0.03, chg_1m: 0.28, chg_3m: 0.54, unit: "%" },
+      inr: { label: "USD / INR", ticker: "INR=X", price: 92.88, chg_1d: 0.12, chg_1m: 0.85, chg_3m: 1.65, unit: "₹" },
+      crude: { label: "WTI Crude Oil", ticker: "CL=F", price: 74.2, chg_1d: 0.45, chg_1m: 2.1, chg_3m: 4.0, unit: "$" },
+      spx: { label: "S&P 500", ticker: "^GSPC", price: 7430.93, chg_1d: 0.28, chg_1m: 2.3, chg_3m: 5.8, unit: "" },
+      vix: { label: "CBOE VIX (Fear)", ticker: "^VIX", price: 14.82, chg_1d: -1.4, chg_1m: -6.5, chg_3m: -11.2, unit: "" },
+      nifty: { label: "NIFTY 50", ticker: "^NSEI", price: 24180.0, chg_1d: 0.22, chg_1m: -1.1, chg_3m: 1.4, unit: "" },
+      copper: { label: "COMEX Copper", ticker: "HG=F", price: 4.42, chg_1d: -0.35, chg_1m: -2.4, chg_3m: -4.2, unit: "$/lb" },
+    },
+    news: {
+      gold: [
+        { title: "Higher-for-Longer Fed Policy Pressures Non-Yielding Bullion", source: "Macro Briefing", date: "2026-12-27", cat: "Fed & Rates", sentiment: "bearish", summary: "Sticky inflation prints have kept hawkish Fed rate expectations elevated, driving US Treasury yields near 5% and raising the opportunity cost of holding gold.", url: "" },
+        { title: "US Dollar Index Near Multi-Month Highs (~106) Weighs on Spot Gold", source: "Macro Briefing", date: "2026-12-26", cat: "USD & Yields", sentiment: "bearish", summary: "A strong dollar caps USD-denominated gold rallies, though concurrent INR depreciation cushions domestic Indian rupee prices.", url: "" },
+        { title: "Emerging-Market Central Banks Continue Sovereign Gold Accumulation", source: "World Gold Council", date: "2026-12-22", cat: "Central Banks", sentiment: "bullish", summary: "Persistent official-sector buying to diversify reserves provides a durable long-term floor beneath gold even during western tightening cycles.", url: "" },
+        { title: "India Customs Duty at 15% + 3% GST Supports Domestic Landed Premium", source: "India Policy", date: "2026-12-20", cat: "India / Policy", sentiment: "mixed", summary: "Effective import duty (10% BCD + 5% AIDC) plus 3% GST sets Indian 24K rates ~18.45% above raw USD→INR parity. Watch upcoming Union Budget announcements closely.", url: "" },
+        { title: "Global Central Banks Synchronize Tighter Liquidity Cycles", source: "Markets Desk", date: "2026-12-19", cat: "Fed & Rates", sentiment: "bearish", summary: "Sticky energy-driven inflation has kept the Fed, ECB, BoE, and BoJ cautious about cutting early; analysts expect clearer easing tailwinds later in 2027.", url: "" },
+        { title: "Subdued VIX (~14.8) Keeps Safe-Haven Premium Muted", source: "Volatility Desk", date: "2026-12-18", cat: "Geopolitics", sentiment: "neutral", summary: "Low equity volatility signals market complacency, often creating calm consolidation windows for patient, staggered accumulation.", url: "" },
+      ],
+      silver: [
+        { title: "Global Silver on Track for Sixth Consecutive Annual Supply Deficit", source: "Silver Institute", date: "2026-12-26", cat: "Industrial / Solar", sentiment: "bullish", summary: "Total demand continues to outpace flat mine production by ~35–46 Moz in 2026. Most silver is a byproduct of copper/lead/zinc mining, limiting quick supply response.", url: "" },
+        { title: "Silver Trades ~65% Below January 2026 All-Time High ($121.65/oz)", source: "Metals Desk", date: "2026-12-27", cat: "USD & Yields", sentiment: "mixed", summary: "After an explosive early-year squeeze, restrictive macro policy triggered a deep correction — improving risk-reward for staggered long-term accumulators.", url: "" },
+        { title: "Gold-to-Silver Ratio Rebounds to ~85.8× (vs ~43× Jan 2026 Low)", source: "Ratio Strategy", date: "2026-12-24", cat: "USD & Yields", sentiment: "bullish", summary: "GSR above 80 historically signals silver is deeply discounted relative to gold, rewarding value-focused investors willing to handle 2–3× higher volatility.", url: "" },
+        { title: "Solar PV Thrifting Cools Peak Silver Loading per Panel", source: "Industrial Metals", date: "2026-12-23", cat: "Industrial / Solar", sentiment: "bearish", summary: "Early-2026 price spikes accelerated silver substitution and thrifting in photovoltaic cells, tempering near-term solar demand growth while non-PV electronics remain firm.", url: "" },
+        { title: "Hawkish Fed & 5% US 10Y Yields Weigh on Speculative Flows", source: "Macro Briefing", date: "2026-12-25", cat: "Fed & Rates", sentiment: "bearish", summary: "Silver absorbs dual pressure: high real yields hurt its monetary appeal while global tightening raises cyclical worries over industrial metal demand.", url: "" },
+        { title: "India Silver Import Duty (15%) & 3% GST Elevate Retail Per-Kg Pricing", source: "India Policy", date: "2026-12-20", cat: "India / Policy", sentiment: "mixed", summary: "Domestic Indian buyers face ~18.45% duty+GST markup over raw parity plus physical storage bulk — making SILVERBEES.NS ETF efficient for large core positions.", url: "" },
+      ],
+    },
+  };
+
+  function getMetalsData() {
+    const live = D.metals;
+    if (live && live.gold && live.silver) return live;
+    return DEFAULT_METALS;
+  }
+
+  function metalInrPerGram(priceUsd, inrRate, dutyPct, gstPct, mode, customRate) {
+    const raw = (priceUsd > 0 && inrRate > 0) ? (priceUsd / TROY_OZ_G) * inrRate : 0;
+    const landed = raw * (1 + (Number(dutyPct) || 0) / 100) * (1 + (Number(gstPct) || 0) / 100);
+    if (mode === "spot") return { eff: raw, raw, landed };
+    if (mode === "custom" && Number(customRate) > 0) return { eff: Number(customRate), raw, landed };
+    return { eff: landed, raw, landed };
+  }
+
+  function computeAccumulationScore(metal, m, gsr, macro) {
+    const factors = [];
+    // 1. Drawdown vs 52W High (mean-reversion / value)
+    const dd = m.dd_52w ?? 0;
+    const ddScore = dd <= -35 ? 92 : dd <= -20 ? 80 : dd <= -10 ? 66 : dd <= -4 ? 50 : 28;
+    factors.push({ name: "52W Drawdown (Value)", reading: `${dd.toFixed(1)}% vs High`, score: ddScore, weight: 0.22, note: dd <= -15 ? "Deep discount from peak" : (dd <= -5 ? "Healthy pullback zone" : "Near highs — avoid chasing") });
+
+    // 2. RSI(14) Mean Reversion
+    const rsi = m.rsi14 ?? 50;
+    const rsiScore = rsi <= 30 ? 95 : rsi <= 40 ? 80 : rsi <= 50 ? 62 : rsi <= 65 ? 45 : 22;
+    factors.push({ name: "RSI (14) Momentum", reading: `${rsi.toFixed(1)}`, score: rsiScore, weight: 0.16, note: rsi <= 35 ? "Oversold accumulation zone" : (rsi >= 65 ? "Overbought — wait for dip" : "Neutral momentum") });
+
+    // 3. Trend vs SMA200 (risk control: don't blindly catch falling knife, reward support reclaim)
+    const sma200 = m.sma200, sma50 = m.sma50, px = m.price_usd || 0;
+    let trScore = 50, trRead = "N/A", trNote = "Waiting for moving averages";
+    if (sma200 && sma50) {
+      const dist200 = ((px / sma200) - 1) * 100;
+      if (px >= sma50 && sma50 >= sma200) { trScore = 68; trRead = `Above 50 & 200 SMA`; trNote = "Confirmed uptrend"; }
+      else if (px < sma200 && dist200 < -15) { trScore = 58; trRead = `${dist200.toFixed(1)}% vs 200 SMA`; trNote = "Stretched below 200 SMA — stagger buys"; }
+      else if (px < sma200) { trScore = 44; trRead = `${dist200.toFixed(1)}% vs 200 SMA`; trNote = "Corrective trend — SIP preferred"; }
+      else { trScore = 60; trRead = `Above 200 SMA`; trNote = "Constructive medium trend"; }
+    }
+    factors.push({ name: "Trend (50 / 200 SMA)", reading: trRead, score: trScore, weight: 0.14, note: trNote });
+
+    // 4. Gold-to-Silver Ratio (relative value)
+    const g = gsr.current ?? 70;
+    let gsrScore = 55, gsrNote = "Balanced ratio (60–80)";
+    if (metal === "silver") {
+      gsrScore = g >= 85 ? 92 : g >= 78 ? 78 : g >= 65 ? 58 : g >= 55 ? 40 : 25;
+      gsrNote = g >= 80 ? "Silver historically cheap vs Gold" : (g <= 55 ? "Silver expensive vs Gold" : "Fair relative value");
+    } else {
+      gsrScore = g <= 55 ? 88 : g <= 65 ? 72 : g <= 80 ? 54 : 38;
+      gsrNote = g <= 60 ? "Gold cheap relative to Silver" : (g >= 80 ? "Silver cheaper relative to Gold" : "Fair relative value");
+    }
+    factors.push({ name: "Gold : Silver Ratio", reading: `${g.toFixed(1)}×`, score: gsrScore, weight: 0.18, note: gsrNote });
+
+    // 5. US Dollar Index (DXY) — inverse
+    const dxy = (macro.dxy && macro.dxy.price) || 100;
+    const dxyChg = (macro.dxy && macro.dxy.chg_1m) ?? 0;
+    const dxyScore = (dxy >= 106 ? 30 : dxy >= 102 ? 46 : dxy <= 98 ? 78 : 62) + (dxyChg < -1 ? 10 : dxyChg > 1.5 ? -8 : 0);
+    factors.push({ name: "USD Index (DXY)", reading: `${dxy.toFixed(2)} (${pct(dxyChg, 1)} 1M)`, score: Math.max(10, Math.min(95, dxyScore)), weight: 0.10, note: dxy >= 104 ? "Strong USD = short-term headwind" : "Softer USD = tailwind" });
+
+    // 6. US 10Y Yield (opportunity cost) — inverse
+    const y10 = (macro.us10y && macro.us10y.price) || 4.0;
+    const y10Chg = (macro.us10y && macro.us10y.chg_1m) ?? 0;
+    const yScore = (y10 >= 4.8 ? 28 : y10 >= 4.2 ? 46 : y10 <= 3.5 ? 80 : 62) + (y10Chg < -0.2 ? 12 : y10Chg > 0.2 ? -8 : 0);
+    factors.push({ name: "US 10Y Yield", reading: `${y10.toFixed(2)}% (${y10Chg >= 0 ? "+" : ""}${y10Chg.toFixed(2)} 1M)`, score: Math.max(10, Math.min(95, yScore)), weight: 0.10, note: y10 >= 4.5 ? "High yields raise holding cost" : "Moderate/falling yields support bullion" });
+
+    // 7. VIX / Industrial Proxy
+    if (metal === "silver") {
+      const cu = macro.copper || {};
+      const cuChg = cu.chg_1m ?? 0;
+      const cuScore = cuChg >= 4 ? 78 : cuChg >= 0 ? 60 : cuChg >= -4 ? 46 : 32;
+      factors.push({ name: "Copper (Ind. Demand)", reading: `${cu.price != null ? "$" + cu.price.toFixed(2) : "—"} (${pct(cuChg, 1)} 1M)`, score: cuScore, weight: 0.10, note: cuChg >= 0 ? "Industrial demand supportive" : "Industrial slowdown drag" });
+    } else {
+      const vix = (macro.vix && macro.vix.price) || 16;
+      const vScore = vix >= 25 ? 82 : vix >= 18 ? 64 : 46;
+      factors.push({ name: "VIX Safe-Haven", reading: `${vix.toFixed(2)}`, score: vScore, weight: 0.10, note: vix >= 22 ? "Elevated fear supports Gold" : "Calm risk-on mood (good for SIP)" });
+    }
+
+    const total = Math.round(factors.reduce((a, f) => a + f.score * f.weight, 0));
+    let verdict, cls, tranchePct, summary;
+    if (total >= 72) {
+      verdict = "STRONG ACCUMULATE"; cls = "strong-buy"; tranchePct = 25;
+      summary = `Favorable value + sentiment setup (${total}/100). Consider deploying a larger tranche (~25% of remaining budget or 2× normal SIP) while keeping dry powder for lower levels.`;
+    } else if (total >= 58) {
+      verdict = "ACCUMULATE (STAGGERED)"; cls = "buy"; tranchePct = 15;
+      summary = `Constructive accumulation zone (${total}/100). Good time to add ~15% of your target or run a stepped SIP; macro headwinds (USD/yields) argue against going all-in at once.`;
+    } else if (total >= 45) {
+      verdict = "NEUTRAL · SIP ONLY"; cls = "neutral"; tranchePct = 8;
+      summary = `Mixed macro & technical signals (${total}/100). Stick to disciplined regular SIP (~8% tranche) rather than aggressive lump-sum buying.`;
+    } else {
+      verdict = "WAIT / PATIENCE"; cls = "wait"; tranchePct = 4;
+      summary = `Unfavorable risk-reward right now (${total}/100). Keep purchases minimal and wait for either RSI < 40, a pullback toward support, or easing DXY/yield pressure.`;
+    }
+    return { total, verdict, cls, tranchePct, summary, factors };
+  }
+
+  function buildMetalPriceSvg(hist, sma50, sma200, colorHex, label) {
+    if (!hist || hist.length < 2) return `<div class="muted" style="padding:18px;text-align:center;">Insufficient history</div>`;
+    const w = 640, h = 165, padL = 48, padR = 12, padT = 12, padB = 22;
+    const vals = hist.map(p => p[1]);
+    const refs = [sma50, sma200].filter(v => v != null && !isNaN(v));
+    let minV = Math.min(...vals, ...refs) * 0.985;
+    let maxV = Math.max(...vals, ...refs) * 1.015;
+    if (maxV <= minV) { maxV += 1; minV -= 1; }
+    const x = i => padL + (i / Math.max(1, hist.length - 1)) * (w - padL - padR);
+    const y = v => padT + (1 - (v - minV) / (maxV - minV)) * (h - padT - padB);
+    const linePts = hist.map((p, i) => `${x(i).toFixed(1)},${y(p[1]).toFixed(1)}`).join(" ");
+    const areaPts = `${x(0).toFixed(1)},${(h - padB).toFixed(1)} ${linePts} ${x(hist.length - 1).toFixed(1)},${(h - padB).toFixed(1)}`;
+    const yTicks = [0, 0.5, 1].map(t => {
+      const v = minV + t * (maxV - minV), yy = y(v).toFixed(1);
+      return `<line x1="${padL}" y1="${yy}" x2="${w - padR}" y2="${yy}" stroke="rgba(148,163,184,.12)"/><text x="${padL - 5}" y="${Number(yy) + 3}" fill="#64748b" font-size="9.5" text-anchor="end" font-family="ui-monospace,monospace">${v >= 100 ? Math.round(v) : v.toFixed(1)}</text>`;
+    }).join("");
+    const refLine = (v, col, lbl) => (v != null && v >= minV && v <= maxV)
+      ? `<line x1="${padL}" y1="${y(v).toFixed(1)}" x2="${w - padR}" y2="${y(v).toFixed(1)}" stroke="${col}" stroke-width="1.2" stroke-dasharray="5 4"/><text x="${w - padR - 2}" y="${(y(v) - 3).toFixed(1)}" fill="${col}" font-size="9" text-anchor="end">${lbl}</text>`
+      : "";
+    const last = hist[hist.length - 1];
+    return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="xMidYMid meet">
+      ${yTicks}
+      ${refLine(sma200, "#a855f7", "SMA200: " + (sma200 >= 100 ? Math.round(sma200) : sma200?.toFixed(2)))}
+      ${refLine(sma50, "#38bdf8", "SMA50: " + (sma50 >= 100 ? Math.round(sma50) : sma50?.toFixed(2)))}
+      <polygon points="${areaPts}" fill="${colorHex}22"/>
+      <polyline points="${linePts}" fill="none" stroke="${colorHex}" stroke-width="2.2"/>
+      <circle cx="${x(hist.length - 1).toFixed(1)}" cy="${y(last[1]).toFixed(1)}" r="3.5" fill="${colorHex}" stroke="#fff" stroke-width="1.2"/>
+      <text x="${padL}" y="${h - 6}" fill="#64748b" font-size="9">${esc(hist[0][0])}</text>
+      <text x="${w / 2}" y="${h - 6}" fill="#64748b" font-size="9" text-anchor="middle">${esc(label)}</text>
+      <text x="${w - padR}" y="${h - 6}" fill="#64748b" font-size="9" text-anchor="end">${esc(last[0])}</text>
+    </svg>`;
+  }
+
+  function buildGsrSvg(gsr) {
+    const hist = (gsr && gsr.history) || [];
+    if (hist.length < 2) return `<div class="muted" style="padding:18px;text-align:center;">Insufficient GSR history</div>`;
+    const w = 640, h = 165, padL = 40, padR = 12, padT = 12, padB = 22;
+    const vals = hist.map(p => p[1]);
+    let minV = Math.min(...vals, 52) - 2, maxV = Math.max(...vals, 85) + 2;
+    const x = i => padL + (i / Math.max(1, hist.length - 1)) * (w - padL - padR);
+    const y = v => padT + (1 - (v - minV) / (maxV - minV)) * (h - padT - padB);
+    const linePts = hist.map((p, i) => `${x(i).toFixed(1)},${y(p[1]).toFixed(1)}`).join(" ");
+    const zoneTop = Math.max(padT, y(80)), zoneBot = Math.min(h - padB, y(60));
+    const last = hist[hist.length - 1];
+    return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="xMidYMid meet">
+      <rect x="${padL}" y="${padT}" width="${w - padL - padR}" height="${Math.max(0, zoneTop - padT).toFixed(1)}" fill="rgba(16,185,129,0.08)"/>
+      <rect x="${padL}" y="${zoneBot.toFixed(1)}" width="${w - padL - padR}" height="${Math.max(0, h - padB - zoneBot).toFixed(1)}" fill="rgba(245,158,11,0.08)"/>
+      <line x1="${padL}" y1="${y(80).toFixed(1)}" x2="${w - padR}" y2="${y(80).toFixed(1)}" stroke="#10b981" stroke-dasharray="4 4" stroke-width="1"/>
+      <text x="${w - padR - 3}" y="${(y(80) - 3).toFixed(1)}" fill="#10b981" font-size="9" text-anchor="end">80× Silver Cheap</text>
+      <line x1="${padL}" y1="${y(60).toFixed(1)}" x2="${w - padR}" y2="${y(60).toFixed(1)}" stroke="#f59e0b" stroke-dasharray="4 4" stroke-width="1"/>
+      <text x="${w - padR - 3}" y="${(y(60) + 10).toFixed(1)}" fill="#fbbf24" font-size="9" text-anchor="end">60× Gold Cheap</text>
+      <text x="${padL - 5}" y="${y(maxV - 2).toFixed(1)}" fill="#64748b" font-size="9.5" text-anchor="end" font-family="ui-monospace,monospace">${Math.round(maxV)}</text>
+      <text x="${padL - 5}" y="${y(70).toFixed(1)}" fill="#64748b" font-size="9.5" text-anchor="end" font-family="ui-monospace,monospace">70</text>
+      <text x="${padL - 5}" y="${y(minV + 2).toFixed(1)}" fill="#64748b" font-size="9.5" text-anchor="end" font-family="ui-monospace,monospace">${Math.round(minV)}</text>
+      <polyline points="${linePts}" fill="none" stroke="#38bdf8" stroke-width="2.2"/>
+      <circle cx="${x(hist.length - 1).toFixed(1)}" cy="${y(last[1]).toFixed(1)}" r="3.5" fill="#38bdf8" stroke="#fff" stroke-width="1.2"/>
+      <text x="${padL}" y="${h - 6}" fill="#64748b" font-size="9">${esc(hist[0][0])}</text>
+      <text x="${w / 2}" y="${h - 6}" fill="#64748b" font-size="9" text-anchor="middle">Gold / Silver Ratio (1Y)</text>
+      <text x="${w - padR}" y="${h - 6}" fill="#64748b" font-size="9" text-anchor="end">${esc(last[0])}</text>
+    </svg>`;
+  }
+
+  function renderMetalPage(metal) {
+    renderHealthHeader();
+    const root = document.getElementById("metal-root-" + metal);
+    if (!root) return;
+    const isGold = metal === "gold";
+    const name = isGold ? "Gold" : "Silver";
+    const cfg = state.metalsCfg[metal];
+    const presets = isGold ? [100, 250, 500, 1000, 2000] : [500, 1000, 2000, 5000, 10000];
+
+    if (!state.metalsMounted[metal]) {
+      root.innerHTML = `
+        <div id="m-hero-${metal}"></div>
+        <div class="kpi-grid" id="m-kpis-${metal}"></div>
+
+        <div class="metal-split">
+          <div class="panel">
+            <h3>Your ${name} Accumulation Planner <span class="muted" style="font-weight:400;">Saved in localStorage</span></h3>
+            <div class="trade-form-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;">
+              <div class="field">
+                <label>Target Goal (grams)</label>
+                <input type="number" min="1" step="10" class="mono" data-m-in="${metal}|targetG" value="${esc(cfg.targetG)}">
+                <div class="preset-row">${presets.map(g => `<button type="button" class="tile" data-m-preset="${metal}|${g}">${g >= 1000 ? (g/1000)+"kg" : g+"g"}</button>`).join("")}</div>
+              </div>
+              <div class="field">
+                <label>Current Holding (grams)</label>
+                <input type="number" min="0" step="1" class="mono" data-m-in="${metal}|currentG" value="${esc(cfg.currentG)}">
+                <div class="muted" style="font-size:10px;margin-top:4px;">Default 0 g · enter your existing ${name.toLowerCase()} weight</div>
+              </div>
+              <div class="field">
+                <label>Avg Buy Price (₹/g) — Optional</label>
+                <input type="number" min="0" step="1" class="mono" placeholder="Leave blank if 0 held" data-m-in="${metal}|avgPrice" value="${esc(cfg.avgPrice)}">
+              </div>
+              <div class="field">
+                <label>Monthly SIP / Budget (₹)</label>
+                <input type="number" min="500" step="1000" class="mono" data-m-in="${metal}|sipInr" value="${esc(cfg.sipInr)}">
+              </div>
+              <div class="field">
+                <label>Price Basis</label>
+                <select data-m-in="${metal}|priceMode">
+                  <option value="landed" ${cfg.priceMode === "landed" ? "selected" : ""}>India Landed (Duty + GST)</option>
+                  <option value="spot" ${cfg.priceMode === "spot" ? "selected" : ""}>Raw Spot (USD → INR)</option>
+                  <option value="custom" ${cfg.priceMode === "custom" ? "selected" : ""}>Custom Dealer Rate (₹/g)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>Custom Dealer Rate (₹/g)</label>
+                <input type="number" min="0" step="1" class="mono" placeholder="Used when Custom selected" data-m-in="${metal}|customRate" value="${esc(cfg.customRate)}">
+              </div>
+              <div class="field">
+                <label>India Import Duty (%)</label>
+                <input type="number" min="0" max="50" step="0.5" class="mono" data-m-in="${metal}|dutyPct" value="${esc(cfg.dutyPct)}">
+              </div>
+              <div class="field">
+                <label>GST (%)</label>
+                <input type="number" min="0" max="28" step="0.5" class="mono" data-m-in="${metal}|gstPct" value="${esc(cfg.gstPct)}">
+              </div>
+            </div>
+          </div>
+          <div class="panel" id="m-answer-${metal}"></div>
+        </div>
+
+        <div id="m-dynamic-${metal}"></div>`;
+      state.metalsMounted[metal] = true;
+    }
+    updateMetalDynamic(metal);
+  }
+
+  function updateMetalDynamic(metal) {
+    const isGold = metal === "gold";
+    const name = isGold ? "Gold" : "Silver";
+    const accent = isGold ? "#fbbf24" : "#e2e8f0";
+    const data = getMetalsData();
+    const m = data[metal] || {};
+    const gsr = data.gsr || {};
+    const macro = data.macro || {};
+    const inrRate = (data.usd_inr && data.usd_inr.price) || (macro.inr && macro.inr.price) || 92.88;
+    const cfg = state.metalsCfg[metal];
+
+    const pxObj = metalInrPerGram(m.price_usd || 0, inrRate, cfg.dutyPct, cfg.gstPct, cfg.priceMode, cfg.customRate);
+    const effRate = pxObj.eff || 0;
+    const targetG = Math.max(0, Number(cfg.targetG) || 0);
+    const currentG = Math.max(0, Number(cfg.currentG) || 0);
+    const remG = Math.max(0, targetG - currentG);
+    const progPct = targetG > 0 ? Math.min(100, (currentG / targetG) * 100) : 0;
+    const avgBuy = Number(cfg.avgPrice) > 0 ? Number(cfg.avgPrice) : 0;
+    const sipInr = Math.max(0, Number(cfg.sipInr) || 0);
+
+    const curValInr = currentG * effRate;
+    const remCostInr = remG * effRate;
+    const remCostUsd = inrRate > 0 ? remCostInr / inrRate : 0;
+    const curCostBasis = currentG * avgBuy;
+    const unrealized = (currentG > 0 && avgBuy > 0) ? (curValInr - curCostBasis) : null;
+
+    const acc = computeAccumulationScore(metal, m, gsr, macro);
+    const recTrancheG = remG > 0 ? Math.max(isGold ? 1 : 10, Math.round(remG * (acc.tranchePct / 100))) : 0;
+    const recTrancheInr = recTrancheG * effRate;
+    const sipGramsMo = effRate > 0 ? sipInr / effRate : 0;
+    const sipMonths = (remG > 0 && sipGramsMo > 0) ? Math.ceil(remG / sipGramsMo) : 0;
+    const newBlendedAvg = (currentG > 0 && avgBuy > 0 && recTrancheG > 0)
+      ? ((currentG * avgBuy + recTrancheG * effRate) / (currentG + recTrancheG))
+      : effRate;
+
+    const isLive = data.source === "live";
+    const srcBadge = `<span class="metal-src-pill ${isLive ? "live" : "snap"}">${isLive ? "● LIVE FETCH" : "SNAPSHOT"}</span>`;
+    const priceModeLbl = cfg.priceMode === "spot" ? "Raw Spot" : (cfg.priceMode === "custom" && Number(cfg.customRate) > 0 ? "Custom Dealer" : `Landed (${cfg.dutyPct}%+${cfg.gstPct}%)`);
+    const sig = m.signal || {};
+    const etf = m.etf || {};
+
+    // Hero
+    document.getElementById(`m-hero-${metal}`).innerHTML = `
+      <div class="metal-hero ${metal}">
+        <div>
+          <h2><span class="metal-dot ${metal}" style="width:10px;height:10px;"></span>${name} Macro &amp; Accumulation Tracker ${srcBadge}</h2>
+          <div class="dim" style="font-size:12px;">
+            Spot <b class="mono">$${num(m.price_usd, 2)}/oz</b> (${pct(m.chg_1d)}) ·
+            India <b>${priceModeLbl}</b>: <b class="mono" style="color:${accent};">₹${num(effRate, 2)}/g</b> ·
+            Updated <span class="mono">${esc(data.updated_ist || "—")}</span> IST
+          </div>
+        </div>
+        <div class="verdict-box">
+          <span class="verdict-pill ${acc.cls}">${esc(acc.verdict)} · ${acc.total}/100</span>
+          <div class="dim" style="font-size:11px;max-width:340px;">${esc(acc.summary)}</div>
+        </div>
+      </div>`;
+
+    // 6-Col KPI Strip
+    const gsrVal = gsr.current ?? 0;
+    const gsrLabel = gsrVal >= 80 ? "Silver Cheap" : (gsrVal <= 60 ? "Gold Cheap" : "Balanced");
+    const gsrCls = isGold ? (gsrVal <= 60 ? "pos" : gsrVal >= 80 ? "warn" : "dim") : (gsrVal >= 80 ? "pos" : gsrVal <= 60 ? "neg" : "dim");
+    const bulkLbl = isGold ? "10g Est." : "1kg Est.";
+    const bulkVal = isGold ? effRate * 10 : effRate * 1000;
+    document.getElementById(`m-kpis-${metal}`).innerHTML = `
+      <div class="kpi"><div class="kpi-label">Spot ${name} (COMEX)</div><div class="kpi-val" style="color:${accent};">$${num(m.price_usd, 2)}</div><div class="kpi-sub">1D <span class="${clsPnL(m.chg_1d)}">${pct(m.chg_1d)}</span> · 1M <span class="${clsPnL(m.chg_1m)}">${pct(m.chg_1m)}</span></div></div>
+      <div class="kpi"><div class="kpi-label">India Rate (${priceModeLbl})</div><div class="kpi-val">₹${num(effRate, 2)}/g</div><div class="kpi-sub">${bulkLbl}: ${inr(bulkVal)}</div></div>
+      <div class="kpi"><div class="kpi-label">Gold : Silver Ratio</div><div class="kpi-val ${gsrCls}">${gsrVal.toFixed(2)}×</div><div class="kpi-sub">${gsrLabel} · 1Y Avg ${gsr.avg_1y != null ? gsr.avg_1y.toFixed(1) : "—"}×</div></div>
+      <div class="kpi"><div class="kpi-label">vs 52W High</div><div class="kpi-val ${clsPnL(m.dd_52w)}">${pct(m.dd_52w, 1)}</div><div class="kpi-sub">Range $${num(m.low_52w, 0)}–$${num(m.high_52w, 0)}</div></div>
+      <div class="kpi"><div class="kpi-label">RSI(14) &amp; Signal</div><div class="kpi-val">${m.rsi14 != null ? m.rsi14.toFixed(1) : "—"} <span class="sig-pill ${sigClass(sig.s)}" style="vertical-align:middle;">${esc(sigText(sig.s))}</span></div><div class="kpi-sub">${esc(etf.ticker || "ETF")}: ₹${num(etf.price, 2)} (${esc(sigText(etf.s))})</div></div>
+      <div class="kpi"><div class="kpi-label">Goal Progress</div><div class="kpi-val" style="color:${accent};">${progPct.toFixed(1)}%</div><div class="kpi-sub">${currentG.toLocaleString("en-IN")} / ${targetG.toLocaleString("en-IN")} g</div></div>`;
+
+    // Direct Answers Panel
+    document.getElementById(`m-answer-${metal}`).innerHTML = `
+      <h3>Is It a Good Time? &amp; What Will It Cost Now?</h3>
+      <div style="font-size:11.5px;" class="dim">
+        <b>Progress to ${targetG.toLocaleString("en-IN")} g target:</b>
+        <span class="mono" style="float:right;color:${accent};">${currentG.toLocaleString("en-IN")} g held · ${remG.toLocaleString("en-IN")} g left</span>
+      </div>
+      <div class="metal-prog-track"><div class="metal-prog-fill ${metal}" style="width:${progPct.toFixed(1)}%;"></div></div>
+      <div class="metal-ans-grid">
+        <div class="metal-ans-card">
+          <div class="l">Current Holding Value</div>
+          <div class="v">${inr(curValInr)}</div>
+          <div class="s">${unrealized != null ? `P&amp;L: <b class="${clsPnL(unrealized)}">${inr(unrealized, true)}</b>` : (currentG === 0 ? "0 g currently held" : "Add Avg Buy for P&amp;L")}</div>
+        </div>
+        <div class="metal-ans-card">
+          <div class="l">Cost to Buy Remaining</div>
+          <div class="v" style="color:${accent};">${inr(remCostInr)}</div>
+          <div class="s">${remG.toLocaleString("en-IN")} g ≈ $${Math.round(remCostUsd).toLocaleString("en-IN")} USD</div>
+        </div>
+        <div class="metal-ans-card">
+          <div class="l">Suggested Tranche (${acc.tranchePct}%)</div>
+          <div class="v pos">${inr(recTrancheInr)}</div>
+          <div class="s">${recTrancheG.toLocaleString("en-IN")} g · New avg ₹${num(newBlendedAvg, 2)}/g</div>
+        </div>
+        <div class="metal-ans-card">
+          <div class="l">SIP Pace (${inr(sipInr)}/mo)</div>
+          <div class="v">${num(sipGramsMo, isGold ? 2 : 1)} g/mo</div>
+          <div class="s">${remG > 0 && sipMonths > 0 ? `Goal ETA: ~${sipMonths} mo (${(sipMonths/12).toFixed(1)} yrs)` : (remG === 0 ? "Goal reached!" : "Set monthly budget")}</div>
+        </div>
+        <div class="metal-ans-card">
+          <div class="l">3-Tier Dip Ladder</div>
+          <div class="v" style="font-size:12px;">₹${num(effRate, 0)} / ${num(effRate*0.95, 0)} / ${num(effRate*0.9, 0)}</div>
+          <div class="s">40% Now · 30% −5% · 30% −10%</div>
+        </div>
+        <div class="metal-ans-card">
+          <div class="l">Volatility &amp; ATR</div>
+          <div class="v">${m.volatility_30d != null ? m.volatility_30d.toFixed(1) + "%" : "—"}</div>
+          <div class="s">Annualized · ATR ${m.atr_pct != null ? m.atr_pct.toFixed(2) + "%" : "—"}/day</div>
+        </div>
+      </div>`;
+
+    // Scenario Table (for remaining grams, or 100g/1000g reference if goal already hit)
+    const scenG = remG > 0 ? remG : targetG || 1000;
+    const scenCost = scenG * effRate;
+    const highUpsidePct = (m.high_52w && m.price_usd > 0) ? ((m.high_52w / m.price_usd) - 1) * 100 : 30;
+    const scenarios = [
+      { lbl: "Bear Case (−15%)", chg: -15 },
+      { lbl: "Flat (0%)", chg: 0 },
+      { lbl: "Base Case (+20%)", chg: 20 },
+      { lbl: "Bull Case (+40%)", chg: 40 },
+      { lbl: `52W High Rebound (${pct(highUpsidePct, 0)})`, chg: highUpsidePct },
+    ];
+    const lotSizes = isGold ? [1, 8, 10, 50, 100, 1000] : [10, 100, 250, 500, 1000, 5000];
+
+    // Macro Drivers with correlation & impact badge
+    const driverRow = (key, corr, inv) => {
+      const d = macro[key];
+      if (!d) return "";
+      const c1m = d.chg_1m ?? 0;
+      let imp = "neutral", impLbl = "NEUTRAL";
+      if (Math.abs(c1m) >= 0.4) {
+        const upIsGood = !inv;
+        imp = (c1m > 0 ? upIsGood : !upIsGood) ? "tailwind" : "headwind";
+        impLbl = imp === "tailwind" ? "TAILWIND" : "HEADWIND";
+      }
+      const hl = (metal === "silver" && key === "copper") ? "highlight-silver" : (metal === "gold" && (key === "dxy" || key === "us10y")) ? "highlight" : "";
+      const valStr = d.price != null ? (d.unit === "₹" ? "₹" + num(d.price, 2) : d.unit === "$" ? "$" + num(d.price, 2) : d.unit === "%" ? num(d.price, 2) + "%" : d.unit === "$/lb" ? "$" + num(d.price, 2) : num(d.price, 2)) : "—";
+      return `<div class="macro-card ${hl}">
+        <div class="macro-head"><span>${esc(d.label)}</span><span class="imp-badge ${imp}">${impLbl}</span></div>
+        <div class="macro-val">${valStr}</div>
+        <div class="macro-sub"><span>1D <b class="${clsPnL(d.chg_1d)}">${pct(d.chg_1d, 2)}</b> · 1M <b class="${clsPnL(d.chg_1m)}">${pct(d.chg_1m, 1)}</b></span><span>${esc(corr)}</span></div>
+      </div>`;
+    };
+    const macroCardsHtml = [
+      driverRow("dxy", "Inverse vs USD", true),
+      driverRow("us10y", "Inverse (opp. cost)", true),
+      driverRow("inr", "+ for INR price", false),
+      driverRow("crude", "Inflation proxy", false),
+      driverRow("vix", "Fear / haven", false),
+      driverRow("spx", "Risk-on alt.", true),
+      driverRow("nifty", "India equity alt.", true),
+      driverRow("copper", isGold ? "Growth proxy" : "Ind. demand +", false),
+    ].join("");
+
+    // GSR Pin (40 to 100 range)
+    const gsrPinPct = Math.max(2, Math.min(98, ((gsrVal - 40) / (100 - 40)) * 100));
+
+    // Factor Breakdown
+    const factorsHtml = acc.factors.map(f => {
+      const col = f.score >= 68 ? "var(--buy)" : f.score >= 48 ? "var(--warn)" : "var(--sell)";
+      return `<div class="factor-row">
+        <div><b>${esc(f.name)}</b><div class="muted" style="font-size:10px;">${Math.round(f.weight*100)}% wt</div></div>
+        <div><div class="factor-bar-bg"><div class="factor-bar-fill" style="width:${f.score}%;background:${col};"></div></div><div class="muted" style="font-size:10px;margin-top:2px;">${esc(f.note)}</div></div>
+        <div class="mono dim" style="text-align:right;font-size:10.5px;">${esc(f.reading)}</div>
+        <div class="mono" style="text-align:right;font-weight:800;color:${col};">${f.score}</div>
+      </div>`;
+    }).join("");
+
+    // News filter
+    const allNews = (data.news && data.news[metal]) || [];
+    const newsCats = ["All", ...new Set(allNews.map(n => n.cat).filter(Boolean))];
+    const activeCat = state.metalsNewsCat[metal] || "All";
+    const filtNews = activeCat === "All" ? allNews : allNews.filter(n => n.cat === activeCat);
+    const newsTilesHtml = newsCats.map(c => `<button type="button" class="tile ${activeCat === c ? "active" : ""}" data-m-newscat="${metal}|${esc(c)}">${esc(c)}</button>`).join("");
+    const newsCardsHtml = filtNews.map(n => {
+      const titleHtml = n.url ? `<a href="${esc(n.url)}" target="_blank" rel="noopener noreferrer" style="color:var(--text);font-weight:700;">${esc(n.title)} ↗</a>` : `<b>${esc(n.title)}</b>`;
+      return `<div class="news-card ${esc(n.sentiment || "neutral")}">
+        <div class="news-meta">
+          <span class="imp-badge ${esc(n.sentiment || "neutral")}">${esc((n.sentiment || "neutral").toUpperCase())}</span>
+          <span>${esc(n.cat || "Macro")}</span> · <span>${esc(n.source || "News")}</span> · <span class="mono">${esc(n.date || "")}</span>
+        </div>
+        <div style="font-size:12.5px;line-height:1.35;">${titleHtml}</div>
+        ${n.summary ? `<div class="dim" style="font-size:11.5px;">${esc(n.summary)}</div>` : ""}
+      </div>`;
+    }).join("");
+
+    // Metal-specific suggestions & vehicles
+    const suggs = isGold ? [
+      { t: "1. Avoid Jewellery for Wealth Goals", b: "Jewellery carries 10–25% making charges plus wastage on resale. Use BIS Hallmarked 999 bars/coins, GOLDBEES.NS ETF, or SGB (secondary market) for your 1,000 g target." },
+      { t: "2. Core SIP + Dip Reserve (70 / 30)", b: "Automate 70% via monthly SIP so you never mistime USD/INR or Fed pivots. Hold 30% in liquid cash to deploy only on −5% to −10% pullbacks or RSI < 38." },
+      { t: "3. Watch the Gold-to-Silver Ratio", b: `At ${gsrVal.toFixed(1)}×, ${gsrVal >= 80 ? "silver is historically cheap vs gold — consider splitting new tranches toward silver until GSR cools below 65×." : gsrVal <= 60 ? "gold is cheap vs silver — tilt accumulation heavily toward gold." : "the ratio is balanced; keep a steady Gold-heavy core."}` },
+      { t: "4. Portfolio Cap: 5–15% of Net Worth", b: "Gold is a currency hedge and drawdown buffer, not a compounding business. Cap total precious metals at 5–15% (e.g., 70% Gold / 30% Silver) to protect equity upside." },
+      { t: "5. Track COMEX + USD/INR Separately", b: `A weak rupee (currently ₹${num(inrRate, 2)}) inflates Indian gold returns even when USD spot is flat. Always check both $/oz and ₹/g before adding aggressively.` },
+      { t: "6. Use Signal's Live ETF Trigger", b: `GOLDBEES.NS is currently ₹${num(etf.price, 2)} with Signal verdict <b>${esc(sigText(etf.s))}</b> (B:${etf.bs ?? "—"}/S:${etf.ss ?? "—"}). Pair macro accumulation zones with daily BUY flips for cleaner entries.` },
+    ] : [
+      { t: "1. Respect Silver's 2–3× Volatility", b: `Silver's annualized volatility (${m.volatility_30d != null ? m.volatility_30d.toFixed(1) : "37"}%) is roughly double gold's. Never deploy a lump sum at once — stagger entries across 6–12+ tranches.` },
+      { t: "2. Storage Bulk Warning (Use ETFs!)", b: "10 kg of physical silver takes major locker space and carries dealer buy-back spreads. Keep core exposure in SILVERBEES.NS ETF or FoF, and limit physical bars to smaller convenient sizes." },
+      { t: "3. Exploit the GSR Rotation Rule", b: `With GSR at ${gsrVal.toFixed(1)}×, ${gsrVal >= 80 ? "silver is in its historically attractive zone (>80×). Consider accumulating silver on dips and rotating profits back into Gold if GSR falls under 60×." : "monitor GSR > 80× for aggressive entries and < 55× for profit rotation into Gold."}` },
+      { t: "4. Track Industrial + Solar + Copper", b: "Unlike gold, 55%+ of silver demand is industrial (PV solar, EVs, electronics, AI hardware). Watch COMEX Copper momentum and solar thrifting trends alongside Fed yields." },
+      { t: "5. Multi-Year Deficit ≠ Straight Line", b: "Even during structural supply deficits, tight liquidity and high real rates can trigger 30–60% drawdowns (like the 2026 pullback). Position size prudently and keep cash reserves." },
+      { t: "6. Pair with Signal's SILVERBEES.NS Call", b: `SILVERBEES.NS is currently ₹${num(etf.price, 2)} with Signal verdict <b>${esc(sigText(etf.s))}</b> (B:${etf.bs ?? "—"}/S:${etf.ss ?? "—"}). Wait for RSI turning up or SELL score dropping when catching deep dips.` },
+    ];
+
+    const fundCard = isGold ? `
+      <div class="panel" style="margin-bottom:8px;">
+        <h3>Gold Structural Drivers &amp; Supply/Demand Snapshot</h3>
+        <div class="metal-ans-grid" style="grid-template-columns:repeat(4,minmax(0,1fr));margin-top:0;">
+          <div class="metal-ans-card"><div class="l">Central Bank Demand</div><div class="v pos">Structural Floor</div><div class="s">EM reserve diversification supports dips</div></div>
+          <div class="metal-ans-card"><div class="l">India Customs + GST</div><div class="v warn">${cfg.dutyPct}% + ${cfg.gstPct}%</div><div class="s">Effective markup ~${(((1+cfg.dutyPct/100)*(1+cfg.gstPct/100)-1)*100).toFixed(1)}% over spot</div></div>
+          <div class="metal-ans-card"><div class="l">1Y / 6M Return (USD)</div><div class="v ${clsPnL(m.chg_1y)}">${pct(m.chg_1y, 1)}</div><div class="s">6M: <b class="${clsPnL(m.chg_6m)}">${pct(m.chg_6m, 1)}</b> · 3M: <b class="${clsPnL(m.chg_3m)}">${pct(m.chg_3m, 1)}</b></div></div>
+          <div class="metal-ans-card"><div class="l">COMEX Signal (1D)</div><div class="v"><span class="sig-pill ${sigClass(sig.s)}">${esc(sigText(sig.s))}</span></div><div class="s">B:${sig.bs ?? "—"} / S:${sig.ss ?? "—"} · ADX ${m.adx14 ?? "—"}</div></div>
+        </div>
+      </div>` : `
+      <div class="panel" style="margin-bottom:8px;">
+        <h3>Silver Industrial Fundamentals &amp; Supply Deficit Snapshot</h3>
+        <div class="metal-ans-grid" style="grid-template-columns:repeat(4,minmax(0,1fr));margin-top:0;">
+          <div class="metal-ans-card"><div class="l">Supply Balance (2026)</div><div class="v pos">6th Deficit Yr</div><div class="s">~35–46 Moz shortfall; byproduct mine supply</div></div>
+          <div class="metal-ans-card"><div class="l">Industrial &amp; Solar Share</div><div class="v">~55%+ (~640 Moz)</div><div class="s">Thrifting cools PV paste; electronics grow</div></div>
+          <div class="metal-ans-card"><div class="l">1Y / 6M Return (USD)</div><div class="v ${clsPnL(m.chg_1y)}">${pct(m.chg_1y, 1)}</div><div class="s">6M: <b class="${clsPnL(m.chg_6m)}">${pct(m.chg_6m, 1)}</b> · 3M: <b class="${clsPnL(m.chg_3m)}">${pct(m.chg_3m, 1)}</b></div></div>
+          <div class="metal-ans-card"><div class="l">COMEX Signal (1D)</div><div class="v"><span class="sig-pill ${sigClass(sig.s)}">${esc(sigText(sig.s))}</span></div><div class="s">B:${sig.bs ?? "—"} / S:${sig.ss ?? "—"} · ADX ${m.adx14 ?? "—"}</div></div>
+        </div>
+      </div>`;
+
+    const vehicleRows = isGold ? `
+      <tr><td class="left"><b>GOLDBEES.NS ETF</b></td><td>99.5% LBMA</td><td class="pos">~0.8% ER (0% making)</td><td class="pos">Instant (NSE)</td><td class="pos">Demat (Free)</td><td class="left">Best core liquid vehicle for SIP &amp; dip buying</td></tr>
+      <tr><td class="left"><b>Physical 999 Bars/Coins</b></td><td>99.9% BIS</td><td class="warn">2–5% spread + 3% GST</td><td class="warn">Dealer visit</td><td class="warn">Locker cost</td><td class="left">Emergency hedge; avoid jewellery (10–25% making)</td></tr>
+      <tr><td class="left"><b>Gold Mutual Fund FoF</b></td><td>Tracks ETF</td><td class="dim">~0.5–1.0% ER</td><td class="pos">T+2 NAV</td><td class="pos">Free (no demat)</td><td class="left">Easy automated monthly SIP without brokerage</td></tr>
+      <tr><td class="left"><b>SGB (Secondary Mkt)</b></td><td>Govt Sovereign</td><td class="pos">No GST + 2.5% coupon</td><td class="dim">Moderate (NSE)</td><td class="pos">Demat (Free)</td><td class="left">Tax-free maturity if held; check premium vs spot!</td></tr>
+      <tr><td class="left"><b>Digital Gold Apps</b></td><td>99.9% vaulted</td><td class="neg">3–6% buy/sell spread</td><td class="pos">Instant</td><td class="warn">Unregulated</td><td class="left">Tiny amounts only; avoid for large 1,000g goals</td></tr>`
+    : `
+      <tr><td class="left"><b>SILVERBEES.NS ETF</b></td><td>99.9% LBMA</td><td class="pos">~0.5–0.7% ER (0% making)</td><td class="pos">Instant (NSE)</td><td class="pos">Demat (Free)</td><td class="left">Best core vehicle — avoids massive physical bulk</td></tr>
+      <tr><td class="left"><b>Silver Mutual Fund FoF</b></td><td>Tracks ETF</td><td class="dim">~0.5–1.0% ER</td><td class="pos">T+2 NAV</td><td class="pos">Free (no demat)</td><td class="left">Hands-free monthly SIP averaging volatility</td></tr>
+      <tr><td class="left"><b>Physical 999 Bars/Coins</b></td><td>99.9% BIS</td><td class="warn">4–8% spread + 3% GST</td><td class="warn">Dealer visit</td><td class="neg">High bulk/kg</td><td class="left">Keep only small fraction physical (e.g., 10–20%)</td></tr>
+      <tr><td class="left"><b>Silver Futures (MCX)</b></td><td>Leveraged</td><td class="dim">Brokerage + rollover</td><td class="pos">Instant</td><td class="warn">Margin risk</td><td class="left">Short-term traders only — NOT for long-term goals</td></tr>
+      <tr><td class="left"><b>Digital Silver Apps</b></td><td>99.9% vaulted</td><td class="neg">4–7% buy/sell spread</td><td class="pos">Instant</td><td class="warn">Unregulated</td><td class="left">Avoid high round-trip spread for accumulation</td></tr>`;
+
+    document.getElementById(`m-dynamic-${metal}`).innerHTML = `
+      <div class="guide-grid">
+        <div class="panel">
+          <h3>${name} 1-Year Price Trend (USD/oz) <span class="muted" style="font-weight:400;">SMA50 / SMA200</span></h3>
+          <div class="chart-box" style="margin:0;">${buildMetalPriceSvg(m.history, m.sma50, m.sma200, accent, `${name} (${m.ticker || ""}) · Spot USD/oz`)}</div>
+        </div>
+        <div class="panel">
+          <h3>Gold-to-Silver Ratio (GSR) History <span class="mono" style="color:${gsrVal >= 80 ? "var(--buy)" : gsrVal <= 60 ? "#fbbf24" : "var(--text-dim)"};">${gsrVal.toFixed(2)}× (${gsrLabel})</span></h3>
+          <div class="chart-box" style="margin:0 0 8px;">${buildGsrSvg(gsr)}</div>
+          <div style="font-size:10.5px;" class="muted">Relative Value Zone (40× → 100×):</div>
+          <div class="gsr-zone-bar">
+            <div class="gsr-z-gold" title="Gold cheap (<60×)"></div>
+            <div class="gsr-z-mid" title="Neutral (60–80×)"></div>
+            <div class="gsr-z-silver" title="Silver cheap (>80×)"></div>
+            <div class="gsr-pin" style="left:${gsrPinPct.toFixed(1)}%;" title="Current GSR: ${gsrVal.toFixed(2)}×"></div>
+          </div>
+          <div style="display:flex;justify-content:space-between;font-size:10px;" class="muted">
+            <span style="color:#fbbf24;">← Gold Cheap (&lt;60×)</span><span>Balanced (60–80×)</span><span class="pos">Silver Cheap (&gt;80×) →</span>
+          </div>
+        </div>
+      </div>
+
+      ${fundCard}
+
+      <div class="guide-grid">
+        <div class="panel">
+          <h3>Future Value Scenarios (Buying ${scenG.toLocaleString("en-IN")} g Today @ ₹${num(effRate, 2)}/g)</h3>
+          <div class="table-wrap" style="border:none;">
+            <table class="ind-grid-table">
+              <thead><tr><th class="left">Scenario</th><th class="right">Implied ₹/g</th><th class="right">Cost Today</th><th class="right">Projected Value</th><th class="right">Gain / Loss</th></tr></thead>
+              <tbody>
+                ${scenarios.map(sc => {
+                  const p = effRate * (1 + sc.chg / 100);
+                  const v = scenG * p;
+                  const gl = v - scenCost;
+                  return `<tr><td class="left"><b>${esc(sc.lbl)}</b></td><td class="right mono">₹${num(p, 2)}</td><td class="right mono dim">${inr(scenCost)}</td><td class="right mono"><b>${inr(v)}</b></td><td class="right mono ${clsPnL(gl)}">${inr(gl, true)}</td></tr>`;
+                }).join("")}
+              </tbody>
+            </table>
+          </div>
+          <div style="margin-top:8px;font-size:11px;" class="muted">
+            <b>Quick Lot Reference (${priceModeLbl}):</b>
+            ${lotSizes.map(g => `<span class="mono" style="margin-left:8px;"><b>${g >= 1000 ? (g/1000)+"kg" : g+"g"}:</b> ${inr(g * effRate)}</span>`).join("")}
+          </div>
+        </div>
+        <div class="panel">
+          <h3>Accumulation Verdict Breakdown <span class="mono" style="font-size:12px;">Score: <b class="${acc.total >= 58 ? "pos" : acc.total >= 45 ? "warn" : "neg"}">${acc.total}/100</b></span></h3>
+          ${factorsHtml}
+        </div>
+      </div>
+
+      <div class="panel" style="margin-bottom:8px;">
+        <h3>Macro Drivers &amp; Factors Affecting ${name} <span class="muted" style="font-weight:400;">Live cross-asset correlations</span></h3>
+        <div class="macro-grid">${macroCardsHtml}</div>
+      </div>
+
+      <div class="panel" style="margin-bottom:8px;">
+        <h3>Recent Macroeconomic News — ${name} <span class="muted" style="font-weight:400;">${allNews.length} stories</span></h3>
+        <div class="tile-scroll" style="margin-bottom:8px;">${newsTilesHtml}</div>
+        <div class="news-grid">${newsCardsHtml || `<div class="muted">No stories in this category.</div>`}</div>
+      </div>
+
+      <div class="panel">
+        <h3>Smart Accumulation Suggestions &amp; Best Vehicles (India)</h3>
+        <div class="sugg-grid">${suggs.map(s => `<div class="sugg-card"><b style="color:${accent};">${esc(s.t)}</b><div>${s.b}</div></div>`).join("")}</div>
+        <div class="table-wrap" style="border:none;">
+          <table class="ind-grid-table">
+            <thead><tr><th class="left">Vehicle</th><th>Purity / Backing</th><th>Fees / Spread</th><th>Liquidity</th><th>Storage</th><th class="left">Best Use Case</th></tr></thead>
+            <tbody>${vehicleRows}</tbody>
+          </table>
+        </div>
+      </div>`;
+  }
+
+  // ---------------- PAGE 8: UPDATES JOURNAL (HARDCODED TIMELINE ONLY) ----------------
   const REPO_CHANGELOG = [
+    { date: "2026-12-27", cat: "feat", title: "Gold & Silver Macro Accumulation Pages + Timeline-Only Updates Journal", body: "Added dedicated Gold and Silver pages with live Yahoo Finance metals/macro fetcher (GC=F, SI=F, INR=X, DXY, US 10Y yield, Crude, S&P 500, VIX, NIFTY 50, Copper, GOLDBEES.NS, SILVERBEES.NS), Gold-to-Silver Ratio history chart, 7-factor accumulation verdict score, interactive target-goal planner (default 1,000 g target / 0 g held), scenario valuation & dip ladder, filterable macro news, and vehicle comparison guide. Converted Updates Journal into a read-only hardcoded timeline with zero manual inputs.", files: "main.py, index.html" },
     { date: "2026-12-24", cat: "perf", title: "Fast 30-Min Incremental Tail Fetch", body: "During intraday 30m scans (RUN_MODE=scan), 30m now fetches only period='1d' (today's closed bars) and merges into the parquet cache; 1h fetches '2d'; and 1d skips redundant Yahoo downloads mid-session until after 15:35 IST close.", files: "main.py, .github/workflows/scan_30min.yml" },
     { date: "2026-12-24", cat: "ops", title: "Backtest Backup Snapshots + 30-Day Artifact Archive", body: "Before Backtest_Scan.yml overwrites bt_summary.json / bt_trades, it saves timestamped copies of index.html & bt_summary.json into backups/ (retaining newest 5 in git) and uploads a 30-day GitHub Actions artifact.", files: ".github/workflows/Backtest_Scan.yml" },
     { date: "2026-12-24", cat: "feat", title: "Cost/Slippage %, ATR(14) & Supertrend Trailing Stops + Risk Sizing", body: "Added round-trip Cost/RT % deduction across Page 2 KPIs, TF strip, summary table, and trade viewer; added SL_ATR_MULT (e.g. 2x ATR) and SL_USE_SUPERTREND trailing stops to main.py; added 1% risk-based position size helper inside Page 1 trade panel.", files: "main.py, index.html, .github/workflows/Backtest_Scan.yml" },
     { date: "2026-12-24", cat: "ops", title: "NSE Market-Holiday Calendar & Watchlist / Multi-TF Telegram Rules", body: "Added nse_holidays.json (2026–2027) so scheduled scans skip cleanly on holidays (zero wasted Actions minutes or false overdue alerts). Added Page 1 ★ Watchlist (localStorage + Export watchlist.txt) and ALERT_RULE filtering (all | confluence | watchlist | best_tf) for Telegram.", files: "nse_holidays.json, main.py, index.html, .github/workflows/scan_30min.yml" },
-    { date: "2026-12-24", cat: "feat", title: "Updates Journal Page & Ops Runbook", body: "Added this changelog page documenting all repo improvements, personal localStorage engineering notes, cron-job.org exact-timing guide, and Tickers.txt cleanup command.", files: "main.py, index.html" },
+    { date: "2026-12-24", cat: "feat", title: "Updates Journal Page Added", body: "Added dedicated changelog page inside the dashboard to document repository milestones, upgrades, fixes, and workflow changes.", files: "main.py, index.html" },
     { date: "2026-12-24", cat: "feat", title: "Tile-Based Filters, Uniform TF Cells, Live Score Steppers & How It Works Guide", body: "Removed top alert banners above data tables; replaced all filter dropdowns with clickable tile filters; unified all 7 timeframes to the compact pill+history format; added Min BUY/SELL score steppers with live recomputation; added Stop-Loss simulator + Page 5 SVG Guide.", files: "main.py, index.html, .github/workflows/Backtest_Scan.yml" },
     { date: "2026-12-24", cat: "fix", title: "Scan Schedule Buffer, Cache Retention & Health Diagnostics Modal", body: "Shifted scan_30min.yml close run from 15:30 to 15:40 IST (past drop_open_bar's 15:35 cutoff), added +2 min bar-publish buffer, kept 3 newest caches, added structured health telemetry + throttled Telegram error alerts, and built clickable Diagnostics modal.", files: "main.py, index.html, .github/workflows/scan_30min.yml, .github/workflows/Backtest_Scan.yml" },
     { date: "2026-12-22", cat: "feat", title: "Per-Trade Backtest Audit Files (bt_trades/<TICKER>.json) & Equity Curve", body: "Exported every individual backtest trade (timestamps, prices, scores, 8 entry/exit indicators, RSI/ADX, bars held) to lazy-loaded per-ticker JSON files with full-screen modal, indicator audit diff, SVG equity curve, and CSV export.", files: "main.py, index.html, bt_trades/, .github/workflows/Backtest_Scan.yml" },
-    { date: "2026-12-21", cat: "feat", title: "4-Page Multi-Timeframe Static Dashboard & Backtest Engine", body: "Transformed single-table screener into a dark-mode GitHub Pages SPA covering 7 timeframes (30m–1M), 6-month virtual portfolio backtest, 500-stock universe browser, and localStorage trade journal with JSON export/import.", files: "main.py, index.html" },
+    { date: "2026-12-21", cat: "feat", title: "Multi-Timeframe Static Dashboard & Backtest Engine", body: "Transformed single-table screener into a dark-mode GitHub Pages SPA covering 7 timeframes (30m–1M), 6-month virtual portfolio backtest, 500-stock universe browser, and localStorage trade journal with JSON export/import.", files: "main.py, index.html" },
   ];
 
   function renderChangelog() {
     renderHealthHeader();
     document.getElementById("cl-timeline").innerHTML = REPO_CHANGELOG.map(e => `
-      <div class="cl-entry c-${e.cat}">
-        <div class="cl-head">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <span class="cl-badge ${e.cat}">${esc(e.cat)}</span>
-            <b>${esc(e.title)}</b>
+      <div class="cl-item">
+        <div class="cl-date-col">${esc(e.date)}</div>
+        <span class="cl-dot ${esc(e.cat)}"></span>
+        <div class="cl-entry c-${esc(e.cat)}">
+          <div class="cl-head">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="cl-badge ${esc(e.cat)}">${esc(e.cat)}</span>
+              <b>${esc(e.title)}</b>
+            </div>
           </div>
-          <span class="mono muted" style="font-size:11px;">${esc(e.date)}</span>
+          <div class="dim" style="font-size:12px;">${esc(e.body)}</div>
+          <div class="cl-files">Files: ${esc(e.files)}</div>
         </div>
-        <div class="dim" style="font-size:12px;">${esc(e.body)}</div>
-        <div class="cl-files">Files: ${esc(e.files)}</div>
       </div>`).join("");
-
-    document.getElementById("cl-user-notes").innerHTML = state.clNotes.length
-      ? state.clNotes.map((n, i) => `<div class="cl-entry c-${esc(n.cat || "feat")}" style="padding:9px 11px;margin-bottom:6px;">
-          <div class="cl-head" style="margin-bottom:2px;">
-            <div><span class="cl-badge ${esc(n.cat || "feat")}">${esc(n.cat || "note")}</span> <b>${esc(n.title)}</b></div>
-            <div style="display:flex;gap:6px;align-items:center;"><span class="mono muted" style="font-size:10px;">${esc(n.date)}</span><button type="button" class="btn btn-sm btn-sell" data-cl-del="${i}">×</button></div>
-          </div>
-          <div class="dim" style="font-size:11.5px;">${esc(n.body)}</div>
-        </div>`).join("")
-      : `<div class="muted" style="font-size:11.5px;">No personal notes yet — add observations or config experiments above.</div>`;
   }
 
   // ---------------- PAGE 5: INTERACTIVE GUIDE SIMULATOR ----------------
@@ -4095,16 +5238,23 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "watchlist.txt"; a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 500);
   });
-  document.getElementById("cl-note-add").addEventListener("click", () => {
-    const title = document.getElementById("cl-note-title").value.trim();
-    const body = document.getElementById("cl-note-body").value.trim();
-    const cat = document.getElementById("cl-note-cat").value;
-    if (!title) { alert("Enter a title for the journal note."); return; }
-    state.clNotes.unshift({ date: todayStr(), cat, title, body });
-    saveClNotes();
-    document.getElementById("cl-note-title").value = "";
-    document.getElementById("cl-note-body").value = "";
-    renderChangelog();
+
+  // Live Metal Planner inputs (no focus loss — updates dynamic containers only)
+  document.addEventListener("input", e => {
+    const inp = e.target.closest("[data-m-in]");
+    if (!inp || inp.tagName === "SELECT") return;
+    const [metal, field] = inp.dataset.mIn.split("|");
+    state.metalsCfg[metal][field] = inp.value;
+    saveMetalsCfg();
+    updateMetalDynamic(metal);
+  });
+  document.addEventListener("change", e => {
+    const sel = e.target.closest("select[data-m-in]");
+    if (!sel) return;
+    const [metal, field] = sel.dataset.mIn.split("|");
+    state.metalsCfg[metal][field] = sel.value;
+    saveMetalsCfg();
+    updateMetalDynamic(metal);
   });
 
   document.getElementById("modal-form").addEventListener("submit", e => {
@@ -4181,7 +5331,21 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
     if ((m = el("[data-sc-breadth]"))) { state.prefs.focusTf = m.dataset.scBreadth; savePrefs(); state.sc.page = 1; renderScreener(); return; }
 
     if ((m = el("[data-wl-toggle]"))) { const tk = m.dataset.wlToggle; if (state.watchlist.has(tk)) state.watchlist.delete(tk); else state.watchlist.add(tk); saveWatchlist(); renderScreener(); return; }
-    if ((m = el("[data-cl-del]"))) { const i = parseInt(m.dataset.clDel, 10); state.clNotes.splice(i, 1); saveClNotes(); renderChangelog(); return; }
+    if ((m = el("[data-m-preset]"))) {
+      const [metal, gStr] = m.dataset.mPreset.split("|");
+      state.metalsCfg[metal].targetG = Number(gStr) || 1000;
+      saveMetalsCfg();
+      const inp = document.querySelector(`[data-m-in="${metal}|targetG"]`);
+      if (inp) inp.value = state.metalsCfg[metal].targetG;
+      updateMetalDynamic(metal);
+      return;
+    }
+    if ((m = el("[data-m-newscat]"))) {
+      const [metal, cat] = m.dataset.mNewscat.split("|");
+      state.metalsNewsCat[metal] = cat;
+      updateMetalDynamic(metal);
+      return;
+    }
     if ((m = el("[data-bt-cost]"))) { state.btSl.costPct = Number(m.dataset.btCost) || 0; saveBtSl(); renderBacktest(); return; }
     if ((m = el("[data-bt-sl]"))) { state.btSl.fixedSl = Number(m.dataset.btSl) || 0; saveBtSl(); renderBacktest(); return; }
     if ((m = el("[data-bt-hold]"))) { state.btSl.minHold = parseInt(m.dataset.btHold, 10) || 0; saveBtSl(); renderBacktest(); return; }
@@ -4294,7 +5458,7 @@ window.__SIGNAL_DATA__ = __SIGNAL_DATA_JSON__;
   renderHealthHeader();
   loadBtSummary();
   const h = (location.hash || "").replace("#", "");
-  switchPage(["screener","backtest","universe","trades","guide","changelog"].includes(h) ? h : "screener");
+  switchPage(["screener","backtest","universe","gold","silver","trades","guide","changelog"].includes(h) ? h : "screener");
 })();
 </script>
 </body>
@@ -4521,6 +5685,10 @@ def main() -> None:
     elif RUN_MODE == "full":
         payload["meta"]["bt_updated"] = payload["meta"]["updated_ist"]
     # (scan mode without embedding: the dashboard fetches bt_summary.json itself)
+
+    metals = fetch_metals_data()
+    if metals:
+        payload["metals"] = metals
 
     OUTPUT_HTML.write_text(build_html(payload), encoding="utf-8")
     elapsed = time.time() - t0
