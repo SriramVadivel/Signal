@@ -254,25 +254,80 @@
       <div class="panel">
         <h3>2. Oscillator 4-Phase State Machine (5 Indicators)</h3>
         <div class="chart-box" style="padding:10px;">
-          <svg viewBox="0 0 560 220" preserveAspectRatio="xMidYMid meet">
-            <!-- Signal line (dashed) -->
-            <path d="M 20 112 Q 160 118 280 110 T 540 108" fill="none" stroke="#64748b" stroke-width="2" stroke-dasharray="5 5"/>
-            <text x="536" y="100" fill="#94a3b8" font-size="9.5" text-anchor="end">Signal Line (SMA/EMA)</text>
-            <!-- Value wave -->
-            <path d="M 20 175 C 65 182, 85 140, 128 112 C 165 86, 200 32, 240 38 C 285 46, 300 84, 345 108 C 390 132, 420 185, 465 180 C 505 176, 520 148, 540 132" fill="none" stroke="#38bdf8" stroke-width="3"/>
-            <!-- Phase labels -->
-            <circle cx="95" cy="140" r="5" fill="#10b981"/><text x="72" y="158" fill="#10b981" font-size="9.5" font-weight="700" text-anchor="middle">EARLY BUY</text><text x="72" y="170" fill="#94a3b8" font-size="8.5" text-anchor="middle">+1 pt (converging)</text>
-            <circle cx="128" cy="112" r="6" fill="#10b981" stroke="#fff" stroke-width="1.5"/><text x="128" y="96" fill="#10b981" font-size="9.5" font-weight="700" text-anchor="middle">CROSS BUY</text><text x="128" y="84" fill="#94a3b8" font-size="8.5" text-anchor="middle">+1 pt</text>
-            <circle cx="195" cy="48" r="5" fill="#10b981"/><text x="195" y="25" fill="#10b981" font-size="9.5" font-weight="700" text-anchor="middle">EXPAND BUY</text><text x="195" y="36" fill="#94a3b8" font-size="8.5" text-anchor="middle">+1 pt (gap widening)</text>
-            <circle cx="275" cy="55" r="5" fill="#94a3b8"/><text x="292" y="32" fill="#cbd5e1" font-size="9.5" font-weight="700" text-anchor="middle">WEAK BUY</text><text x="292" y="43" fill="#94a3b8" font-size="8.5" text-anchor="middle">0 pts (fading)</text>
-            <circle cx="315" cy="90" r="5" fill="#f43f5e"/><text x="366" y="75" fill="#f43f5e" font-size="9.5" font-weight="700" text-anchor="middle">EARLY SELL</text><text x="366" y="86" fill="#94a3b8" font-size="8.5" text-anchor="middle">+1 pt (converging)</text>
-            <circle cx="345" cy="108" r="6" fill="#f43f5e" stroke="#fff" stroke-width="1.5"/><text x="345" y="132" fill="#f43f5e" font-size="9.5" font-weight="700" text-anchor="middle">CROSS SELL</text><text x="345" y="143" fill="#94a3b8" font-size="8.5" text-anchor="middle">+1 pt</text>
-            <circle cx="428" cy="168" r="5" fill="#f43f5e"/><text x="428" y="196" fill="#f43f5e" font-size="9.5" font-weight="700" text-anchor="middle">EXPAND SELL</text><text x="428" y="207" fill="#94a3b8" font-size="8.5" text-anchor="middle">+1 pt (falling fast)</text>
-            <circle cx="515" cy="154" r="5" fill="#94a3b8"/><text x="515" y="177" fill="#cbd5e1" font-size="9.5" font-weight="700" text-anchor="middle">WEAK SELL</text><text x="515" y="188" fill="#94a3b8" font-size="8.5" text-anchor="middle">0 pts</text>
+          <svg viewBox="0 0 680 282" preserveAspectRatio="xMidYMid meet">
+            <!-- Top SELL band & Bottom BUY band -->
+            <rect x="16" y="8" width="320" height="58" rx="8" fill="rgba(244,63,94,0.08)" stroke="rgba(244,63,94,0.28)"/>
+            <text x="176" y="22" fill="#fda4af" font-size="9" font-weight="800" text-anchor="middle" letter-spacing="0.06em">SELL CALLS · TOP · DESCENDING ↓</text>
+
+            <rect x="344" y="216" width="320" height="58" rx="8" fill="rgba(16,185,129,0.08)" stroke="rgba(16,185,129,0.28)"/>
+            <text x="504" y="266" fill="#6ee7b7" font-size="9" font-weight="800" text-anchor="middle" letter-spacing="0.06em">BUY CALLS · BOTTOM · ASCENDING ↑</text>
+
+            <!-- Center divider between descending SELL leg and ascending BUY leg -->
+            <line x1="340" y1="68" x2="340" y2="212" stroke="#33476b" stroke-width="1" stroke-dasharray="3 4"/>
+
+            <!-- Signal line (dashed horizontal reference) -->
+            <line x1="24" y1="138" x2="656" y2="138" stroke="#64748b" stroke-width="2" stroke-dasharray="5 5"/>
+            <text x="654" y="130" fill="#94a3b8" font-size="9" text-anchor="end">Signal Line (SMA/EMA)</text>
+
+            <!-- Value wave: starts high (peak), descends through trough, ascends back to peak -->
+            <path d="M 34.0 84.0 L 41.6 84.2 L 49.3 84.7 L 57.0 85.5 L 64.6 86.6 L 72.2 88.1 L 79.9 89.9 L 87.5 92.0 L 95.2 94.3 L 102.9 96.9 L 110.5 99.8 L 118.2 102.9 L 125.8 106.3 L 133.4 109.8 L 141.1 113.5 L 148.8 117.3 L 156.4 121.3 L 164.0 125.4 L 171.7 129.6 L 179.3 133.8 L 187.0 138.0 L 194.7 142.2 L 202.3 146.4 L 209.9 150.6 L 217.6 154.7 L 225.2 158.7 L 232.9 162.5 L 240.6 166.2 L 248.2 169.7 L 255.8 173.1 L 263.5 176.2 L 271.1 179.1 L 278.8 181.7 L 286.4 184.0 L 294.1 186.1 L 301.8 187.9 L 309.4 189.4 L 317.1 190.5 L 324.7 191.3 L 332.3 191.8 L 340.0 192.0 L 347.6 191.8 L 355.3 191.3 L 362.9 190.5 L 370.6 189.4 L 378.2 187.9 L 385.9 186.1 L 393.6 184.0 L 401.2 181.7 L 408.9 179.1 L 416.5 176.2 L 424.1 173.1 L 431.8 169.7 L 439.4 166.2 L 447.1 162.5 L 454.8 158.7 L 462.4 154.7 L 470.1 150.6 L 477.7 146.4 L 485.4 142.2 L 493.0 138.0 L 500.6 133.8 L 508.3 129.6 L 516.0 125.4 L 523.6 121.3 L 531.2 117.3 L 538.9 113.5 L 546.6 109.8 L 554.2 106.3 L 561.9 102.9 L 569.5 99.8 L 577.1 96.9 L 584.8 94.3 L 592.4 92.0 L 600.1 89.9 L 607.8 88.1 L 615.4 86.6 L 623.1 85.5 L 630.7 84.7 L 638.4 84.2 L 646.0 84.0" fill="none" stroke="#38bdf8" stroke-width="3" stroke-linecap="round"/>
+
+            <!-- Leader lines: SELL up to top band -->
+            <line x1="101.3" y1="96.4" x2="72" y2="58" stroke="rgba(244,63,94,0.45)" stroke-width="1" stroke-dasharray="2 2"/>
+            <line x1="187.0" y1="138.0" x2="150" y2="58" stroke="rgba(244,63,94,0.45)" stroke-width="1" stroke-dasharray="2 2"/>
+            <line x1="254.3" y1="172.4" x2="230" y2="58" stroke="rgba(244,63,94,0.45)" stroke-width="1" stroke-dasharray="2 2"/>
+            <line x1="309.4" y1="189.4" x2="303" y2="58" stroke="rgba(148,163,184,0.45)" stroke-width="1" stroke-dasharray="2 2"/>
+
+            <!-- Leader lines: BUY down to bottom band -->
+            <line x1="407.3" y1="179.6" x2="386" y2="220" stroke="rgba(16,185,129,0.45)" stroke-width="1" stroke-dasharray="2 2"/>
+            <line x1="493.0" y1="138.0" x2="466" y2="220" stroke="rgba(16,185,129,0.45)" stroke-width="1" stroke-dasharray="2 2"/>
+            <line x1="560.3" y1="103.6" x2="548" y2="220" stroke="rgba(16,185,129,0.45)" stroke-width="1" stroke-dasharray="2 2"/>
+            <line x1="615.4" y1="86.6" x2="624" y2="220" stroke="rgba(148,163,184,0.45)" stroke-width="1" stroke-dasharray="2 2"/>
+
+            <!-- SELL dots (descending left -> right) -->
+            <circle cx="101.3" cy="96.4" r="5" fill="#f43f5e"/>
+            <circle cx="187.0" cy="138.0" r="6" fill="#f43f5e" stroke="#fff" stroke-width="1.5"/>
+            <circle cx="254.3" cy="172.4" r="5" fill="#f43f5e"/>
+            <circle cx="309.4" cy="189.4" r="5" fill="#94a3b8"/>
+
+            <!-- SELL labels in TOP band -->
+            <text x="72" y="40" fill="#f43f5e" font-size="9" font-weight="700" text-anchor="middle">EARLY SELL</text>
+            <text x="72" y="51" fill="#94a3b8" font-size="7.8" text-anchor="middle">+1 pt (converging)</text>
+
+            <text x="150" y="40" fill="#f43f5e" font-size="9" font-weight="700" text-anchor="middle">CROSS SELL</text>
+            <text x="150" y="51" fill="#94a3b8" font-size="7.8" text-anchor="middle">+1 pt (cross ↓)</text>
+
+            <text x="230" y="40" fill="#f43f5e" font-size="9" font-weight="700" text-anchor="middle">EXPAND SELL</text>
+            <text x="230" y="51" fill="#94a3b8" font-size="7.8" text-anchor="middle">+1 pt (falling fast)</text>
+
+            <text x="303" y="40" fill="#cbd5e1" font-size="9" font-weight="700" text-anchor="middle">WEAK SELL</text>
+            <text x="303" y="51" fill="#94a3b8" font-size="7.8" text-anchor="middle">0 pts (fading)</text>
+
+            <!-- BUY dots (ascending left -> right) -->
+            <circle cx="407.3" cy="179.6" r="5" fill="#10b981"/>
+            <circle cx="493.0" cy="138.0" r="6" fill="#10b981" stroke="#fff" stroke-width="1.5"/>
+            <circle cx="560.3" cy="103.6" r="5" fill="#10b981"/>
+            <circle cx="615.4" cy="86.6" r="5" fill="#94a3b8"/>
+
+            <!-- BUY labels in BOTTOM band -->
+            <text x="386" y="236" fill="#10b981" font-size="9" font-weight="700" text-anchor="middle">EARLY BUY</text>
+            <text x="386" y="247" fill="#94a3b8" font-size="7.8" text-anchor="middle">+1 pt (converging)</text>
+
+            <text x="466" y="236" fill="#10b981" font-size="9" font-weight="700" text-anchor="middle">CROSS BUY</text>
+            <text x="466" y="247" fill="#94a3b8" font-size="7.8" text-anchor="middle">+1 pt (cross ↑)</text>
+
+            <text x="548" y="236" fill="#10b981" font-size="9" font-weight="700" text-anchor="middle">EXPAND BUY</text>
+            <text x="548" y="247" fill="#94a3b8" font-size="7.8" text-anchor="middle">+1 pt (rising fast)</text>
+
+            <text x="624" y="236" fill="#cbd5e1" font-size="9" font-weight="700" text-anchor="middle">WEAK BUY</text>
+            <text x="624" y="247" fill="#94a3b8" font-size="7.8" text-anchor="middle">0 pts (fading)</text>
+
+            <!-- Trough / Peak orientation hints -->
+            <text x="340" y="207" fill="#64748b" font-size="8" text-anchor="middle">Trough (turn ↑)</text>
           </svg>
         </div>
         <div class="dim" style="font-size:11.5px;">
-          <b>Why WEAK gives 0 points:</b> Once a trend is still above its signal line but losing slope or narrowing its gap, it stops awarding bullish points — preventing late entries at tops while warning early exits.
+          <b>Top = SELL (descending ↓):</b> starts at the peak and rolls over through the signal line. <b>Bottom = BUY (ascending ↑):</b> turns up from the trough and climbs back through the signal line. <b>Why WEAK gives 0 points:</b> once momentum decelerates, it stops awarding points to prevent late entries/exits.
         </div>
       </div>
 

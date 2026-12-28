@@ -380,6 +380,7 @@
   .chart-box {
     background: var(--bg); border: 1px solid var(--border);
     border-radius: 8px; padding: 8px 10px; margin-bottom: 10px;
+    max-width: 100%; overflow-x: auto;
   }
   .chart-box svg { width: 100%; height: auto; display: block; }
   .chart-head {
@@ -436,19 +437,20 @@
   }
   .guide-hero h2 { margin: 0 0 3px; font-size: 16px; }
   .guide-grid {
-    display: grid; grid-template-columns: 1fr 1fr;
+    display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     gap: 8px; margin-bottom: 8px; align-items: stretch;
   }
+  .guide-grid > .panel { min-width: 0; }
   .sim-ind-btn {
     background: var(--bg); border: 1px solid var(--border); border-radius: 7px;
     padding: 6px 9px; cursor: pointer; text-align: left; color: var(--text);
     display: flex; justify-content: space-between; align-items: center; gap: 6px;
-    transition: all .12s;
+    transition: all .12s; min-width: 0;
   }
   .sim-ind-btn:hover { border-color: var(--border-bright); }
   .sim-ind-btn.s-B { background: var(--buy-bg); border-color: var(--buy-bd); }
   .sim-ind-btn.s-S { background: var(--sell-bg); border-color: var(--sell-bd); }
-  .sim-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+  .sim-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: 6px; }
   .session-bar {
     display: grid; grid-template-columns: 2fr 2fr 2.25fr; gap: 4px; margin-top: 6px;
   }
