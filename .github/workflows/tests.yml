@@ -35,7 +35,7 @@ jobs:
           pip install pytest
 
       - name: Run unit tests
-        run: pytest -q
+        run: python -m pytest -q
 
       - name: Syntax check embedded JS
         run: |
