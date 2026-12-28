@@ -17,10 +17,25 @@
     "2026-11-24": "Prakash Gurpurb Sri Guru Nanak Dev",
     "2026-12-25": "Christmas",
     "2027-01-26": "Republic Day",
+    "2027-03-10": "Id-Ul-Fitr (Ramadan Eid)",
+    "2027-03-22": "Holi",
     "2027-03-26": "Good Friday",
     "2027-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
-    "2027-08-15": "Independence Day",
-    "2027-10-02": "Mahatma Gandhi Jayanti",
-    "2027-12-25": "Christmas"
+    "2027-04-15": "Shri Ram Navami",
+    "2027-04-19": "Shri Mahavir Jayanti",
+    "2027-05-17": "Bakri Id (Id-Ul-Zuha)",
+    "2027-06-16": "Muharram",
+    "2027-10-29": "Diwali Laxmi Pujan (Muhurat Trading only)"
+  },
+  "weekend_holidays_2027": {
+    "2027-03-06": "Mahashivratri (Saturday)",
+    "2027-05-01": "Maharashtra Day (Saturday)",
+    "2027-08-15": "Independence Day (Sunday)",
+    "2027-09-04": "Ganesh Chaturthi (Saturday)",
+    "2027-10-02": "Mahatma Gandhi Jayanti (Saturday)",
+    "2027-10-09": "Dussehra (Saturday)",
+    "2027-10-30": "Diwali Balipratipada (Saturday)",
+    "2027-11-14": "Prakash Gurpurb Sri Guru Nanak Dev (Sunday)",
+    "2027-12-25": "Christmas (Saturday)"
   }
 }

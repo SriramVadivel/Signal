@@ -19,7 +19,7 @@ permissions:
   actions: write    # prune old price-data caches
 
 concurrency:
-  group: stock-scan
+  group: stock-pipeline
   cancel-in-progress: false
 
 jobs:
@@ -62,6 +62,12 @@ jobs:
           # 1d (default), 30m, 1h, 2h, 4h, 1w, 1mo. The dashboard always computes all 7 timeframes.
           INTERVAL: ${{ vars.INTERVAL || '1d' }}
           BATCH_SIZE: ${{ vars.BATCH_SIZE || '50' }}
+          MIN_BUY_SCORE: ${{ vars.MIN_BUY_SCORE || '3' }}
+          MIN_SELL_SCORE: ${{ vars.MIN_SELL_SCORE || '2' }}
+          INCLUDE_EARLY_BUY: ${{ vars.INCLUDE_EARLY_BUY || '1' }}
+          INCLUDE_EARLY_SELL: ${{ vars.INCLUDE_EARLY_SELL || '1' }}
+          DEDUPE_MOM_ROC: ${{ vars.DEDUPE_MOM_ROC || '0' }}
+          TREND_FILTER_EMA: ${{ vars.TREND_FILTER_EMA || '0' }}
         run: python main.py
 
       - name: Commit and push results

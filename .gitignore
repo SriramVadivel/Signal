@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
 data_cache/
+backups/
+.pytest_cache/
+*.egg-info/

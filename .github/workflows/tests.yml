@@ -1,0 +1,42 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "main.py"
+      - "build_universe.py"
+      - "scanner/**"
+      - "web/**"
+      - "tests/**"
+      - "requirements.txt"
+  pull_request:
+    paths:
+      - "main.py"
+      - "build_universe.py"
+      - "scanner/**"
+      - "web/**"
+      - "tests/**"
+      - "requirements.txt"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: |
+          pip install -r requirements.txt
+          pip install pytest
+
+      - name: Run unit tests
+        run: pytest -q
+
+      - name: Syntax check embedded JS
+        run: |
+          node --check web/app.js
