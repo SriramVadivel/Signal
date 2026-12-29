@@ -27,3 +27,7 @@ def test_build_html_inlines_assets_and_escapes_script_close():
     assert "safeUrl" in html
     assert "STATIC FALLBACK" in html
     assert "<\\/script>" in html
+    assert 'id="page-silver"' not in html
+    assert 'data-page="silver"' not in html
+    assert 'id="page-gold"' in html
+    assert "Price Basis &amp; Tax Settings" in html

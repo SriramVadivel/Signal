@@ -1,4 +1,4 @@
-"""Precious Metals (Gold & Silver) macro drivers, ETFs, and cached RSS news fetcher."""
+"""Gold macro drivers, GOLDBEES.NS ETF, Gold:Silver Ratio (SI=F), and cached RSS news fetcher."""
 from __future__ import annotations
 
 import json
@@ -26,7 +26,7 @@ _METALS_CACHE_NAME = "metals_1d"
 _METALS_PERIOD = "2y"
 _METALS_SYMBOLS = [
     "GC=F", "SI=F", "INR=X", "DX-Y.NYB", "^TNX", "CL=F", "^GSPC", "^VIX", "^NSEI", "HG=F",
-    "GOLDBEES.NS", "SILVERBEES.NS",
+    "GOLDBEES.NS",
 ]
 
 _FALLBACK_GOLD_NEWS: list[dict[str, Any]] = [
@@ -67,49 +67,6 @@ _FALLBACK_GOLD_NEWS: list[dict[str, Any]] = [
         "cat": "India / Policy",
         "sentiment": "mixed",
         "summary": "Physical gold in India trades above raw USD-to-INR spot once customs duty and GST are applied.",
-        "url": "",
-        "is_fallback": True,
-    },
-]
-
-_FALLBACK_SILVER_NEWS: list[dict[str, Any]] = [
-    {
-        "title": "Global Silver Faces Ongoing Structural Supply Deficit",
-        "source": "Silver Institute",
-        "date": "2026-12-26",
-        "cat": "Industrial / Solar",
-        "sentiment": "bullish",
-        "summary": "Industrial demand continues to pressure flat mine production (most silver is mined as a byproduct of copper, lead, and zinc).",
-        "url": "",
-        "is_fallback": True,
-    },
-    {
-        "title": "Solar PV Thrifting Moderates Peak Silver Loading per Panel",
-        "source": "Industrial Metals",
-        "date": "2026-12-23",
-        "cat": "Industrial / Solar",
-        "sentiment": "mixed",
-        "summary": "Price spikes push solar manufacturers to reduce silver paste per cell, moderating incremental growth even as total global solar capacity expands.",
-        "url": "",
-        "is_fallback": True,
-    },
-    {
-        "title": "Gold-to-Silver Ratio Guides Relative Value Allocation",
-        "source": "Metals Strategy",
-        "date": "2026-12-24",
-        "cat": "USD & Yields",
-        "sentiment": "neutral",
-        "summary": "Elevated GSR readings historically indicate silver is relatively inexpensive versus gold, though volatility remains 2–3x higher.",
-        "url": "",
-        "is_fallback": True,
-    },
-    {
-        "title": "India Silver Import Duty & GST Elevate Retail Per-Kg Cost",
-        "source": "India Policy",
-        "date": "2026-12-20",
-        "cat": "India / Policy",
-        "sentiment": "mixed",
-        "summary": "Domestic silver prices reflect international spot converted at USD/INR plus import duty and GST, making liquid ETFs efficient for large core allocations.",
         "url": "",
         "is_fallback": True,
     },
@@ -196,8 +153,8 @@ def _news_cache_path() -> Path:
     return config.CACHE_DIR / "metals_news.json"
 
 
-def _load_news_cached() -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool, bool]:
-    """Load cached RSS headlines when fresh; otherwise fetch live and update cache."""
+def _load_news_cached() -> tuple[list[dict[str, Any]], bool]:
+    """Load cached Gold RSS headlines when fresh; otherwise fetch live and update cache."""
     ttl_s = config.METALS_CACHE_TTL_MIN * 60
     cp = _news_cache_path()
     if ttl_s > 0 and cp.exists():
@@ -206,35 +163,28 @@ def _load_news_cached() -> tuple[list[dict[str, Any]], list[dict[str, Any]], boo
             age_s = time.time() - float(cached.get("saved_at_ts") or 0)
             if age_s < ttl_s:
                 g = cached.get("gold") or []
-                s = cached.get("silver") or []
                 g_fb = bool(cached.get("gold_is_fallback", False))
-                s_fb = bool(cached.get("silver_is_fallback", False))
-                if g and s:
-                    return g, s, g_fb, s_fb
+                if g:
+                    return g, g_fb
         except (OSError, json.JSONDecodeError, ValueError):
             pass
 
     gold_live = _fetch_rss_news("gold price macro Fed central bank OR bullion", "gold", limit=8)
-    silver_live = _fetch_rss_news("silver price industrial solar deficit OR bullion", "silver", limit=8)
     g_fb = not bool(gold_live)
-    s_fb = not bool(silver_live)
     gold_out = gold_live if gold_live else _FALLBACK_GOLD_NEWS
-    silver_out = silver_live if silver_live else _FALLBACK_SILVER_NEWS
 
-    # Only cache when at least one live feed succeeded (so transient RSS failures retry next run)
-    if not (g_fb and s_fb) and ttl_s > 0:
+    # Only cache when live feed succeeded (so transient RSS failures retry next run)
+    if not g_fb and ttl_s > 0:
         try:
             config.CACHE_DIR.mkdir(parents=True, exist_ok=True)
             cp.write_text(json.dumps({
                 "saved_at_ts": time.time(),
                 "gold": gold_out,
-                "silver": silver_out,
                 "gold_is_fallback": g_fb,
-                "silver_is_fallback": s_fb,
             }, ensure_ascii=False), encoding="utf-8")
         except OSError:
             pass
-    return gold_out, silver_out, g_fb, s_fb
+    return gold_out, g_fb
 
 
 def _pct_change_n(s: pd.Series, bars: int) -> float | None:
@@ -402,15 +352,14 @@ def _load_metals_frames() -> dict[str, pd.DataFrame]:
 
 
 def fetch_metals_data() -> dict[str, Any] | None:
-    """Fetch live Gold, Silver, Gold/Silver ratio, macro drivers, ETFs & cached news headlines."""
+    """Fetch live Gold, Gold/Silver ratio (SI=F), macro drivers, GOLDBEES.NS ETF & cached news headlines."""
     if not config.FETCH_METALS:
         return None
     t0 = time.time()
     frames = _load_metals_frames()
     gold_stats = _metal_stats(frames.get("GC=F"), "GC=F", frames.get("GOLDBEES.NS"), "GOLDBEES.NS")
-    silver_stats = _metal_stats(frames.get("SI=F"), "SI=F", frames.get("SILVERBEES.NS"), "SILVERBEES.NS")
-    if not gold_stats or not silver_stats:
-        config.log.warning("Metals fetch incomplete (gold=%s, silver=%s) — skipping metals update", bool(gold_stats), bool(silver_stats))
+    if not gold_stats:
+        config.log.warning("Metals fetch incomplete (gold=False) — skipping metals update")
         return None
 
     def _macro_entry(sym: str, label: str, unit: str) -> dict[str, Any]:
@@ -428,7 +377,7 @@ def fetch_metals_data() -> dict[str, Any] | None:
             "unit": unit,
         }
 
-    gsr_cur = round(gold_stats["price_usd"] / silver_stats["price_usd"], 2) if silver_stats["price_usd"] > 0 else 0.0
+    gsr_cur = 0.0
     gsr_hist: list[list[Any]] = []
     gsr_avg = gsr_min = gsr_max = gsr_chg_1d = None
     g_df, s_df = frames.get("GC=F"), frames.get("SI=F")
@@ -456,7 +405,7 @@ def fetch_metals_data() -> dict[str, Any] | None:
                 idxs.append(len(ratio_s) - 1)
             gsr_hist = [[ratio_s.index[i].strftime("%Y-%m-%d"), round(float(ratio_s.iloc[i]), 2)] for i in idxs]
 
-    gold_news, silver_news, gold_is_fb, silver_is_fb = _load_news_cached()
+    gold_news, gold_is_fb = _load_news_cached()
     now_ist = datetime.now(timezone.utc).astimezone(config.IST).strftime("%Y-%m-%d %H:%M")
 
     result = {
@@ -475,7 +424,6 @@ def fetch_metals_data() -> dict[str, Any] | None:
             "history": gsr_hist,
         },
         "gold": gold_stats,
-        "silver": silver_stats,
         "macro": {
             "dxy": _macro_entry("DX-Y.NYB", "US Dollar Index (DXY)", ""),
             "us10y": _macro_entry("^TNX", "US 10Y Treasury Yield", "%"),
@@ -488,18 +436,15 @@ def fetch_metals_data() -> dict[str, Any] | None:
         },
         "news": {
             "gold": gold_news,
-            "silver": silver_news,
         },
         "news_is_fallback": {
             "gold": gold_is_fb,
-            "silver": silver_is_fb,
         },
     }
     config.log.info(
-        "Fetched metals data in %.1fs | Gold $%.1f | Silver $%.2f | GSR %.2f | USD/INR %.2f | News G:%d%s S:%d%s",
-        time.time() - t0, gold_stats["price_usd"], silver_stats["price_usd"], gsr_cur,
+        "Fetched gold data in %.1fs | Gold $%.1f | GSR %.2f | USD/INR %.2f | News G:%d%s",
+        time.time() - t0, gold_stats["price_usd"], gsr_cur,
         result["usd_inr"]["price"] or 0.0,
         len(gold_news), " (fallback)" if gold_is_fb else "",
-        len(silver_news), " (fallback)" if silver_is_fb else "",
     )
     return result

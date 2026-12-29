@@ -1,8 +1,8 @@
 # Signal — NSE Multi-Timeframe Screener, Backtester & Dashboard
 
-Automated NSE equity screener, 6-month backtester, precious metals macro tracker, and zero-backend **8-page static dashboard** (`index.html`) powered by GitHub Actions.
+Automated NSE equity screener, 6-month backtester, Gold macro tracker, and zero-backend **7-page static dashboard** (`index.html`) powered by GitHub Actions.
 
-**Pages:** Screener · Backtest · Universe · Gold · Silver · Trades · Guide · Changelog
+**Pages:** Screener · Backtest · Universe · Gold · Trades · Guide · Changelog
 
 ## Project Structure
 
@@ -15,7 +15,7 @@ scanner/
   data.py               # Universe loading, yfinance batching, parquet cache, closed-bar resampling
   indicators.py         # Pine-compatible indicators (RSI, DMI/ADX, Supertrend) & signal scoring
   backtest.py           # Compounded equity, M2M drawdown, numpy-accelerated backtest engine
-  metals.py             # Cached Gold/Silver macro drivers & sanitized RSS news fetcher
+  metals.py             # Cached Gold macro drivers, GSR & sanitized RSS news fetcher
   notify.py             # De-duplicated Telegram alerts & structured run-health alerts
   render.py             # Bundles web/* assets + JSON payload into self-contained index.html
   cli.py                # RUN_MODE=scan | backtest | full orchestrator

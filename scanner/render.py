@@ -16,6 +16,6 @@ def load_dashboard_template() -> str:
 
 
 def build_html(payload: dict[str, Any]) -> str:
-    """Inject compact JSON payload into the 8-page dark-mode static HTML template."""
+    """Inject compact JSON payload into the 7-page dark-mode static HTML template."""
     data_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).replace("</", "<\\/")
     return load_dashboard_template().replace("__SIGNAL_DATA_JSON__", data_json)
