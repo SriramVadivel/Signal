@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from scanner.metals import sanitize_url
+from scanner.metals import _METALS_SYMBOLS, _QAR_PEG, sanitize_url
 from scanner.render import build_html
 
 
@@ -11,6 +11,11 @@ def test_sanitize_url():
     assert sanitize_url("data:text/html,<script>alert(1)</script>") == ""
     assert sanitize_url("/relative/path") == ""
     assert sanitize_url("") == ""
+
+
+def test_metals_includes_qar_fx_peg():
+    assert "QAR=X" in _METALS_SYMBOLS
+    assert _QAR_PEG == 3.64
 
 
 def test_build_html_inlines_assets_and_escapes_script_close():
@@ -30,4 +35,8 @@ def test_build_html_inlines_assets_and_escapes_script_close():
     assert 'id="page-silver"' not in html
     assert 'data-page="silver"' not in html
     assert 'id="page-gold"' in html
-    assert "Price Basis &amp; Tax Settings" in html
+    assert "Basis, Purity &amp; India Ref" in html
+    assert "Avg Buy (QAR/g)" in html
+    assert "Buying Gold in Qatar" in html
+    assert "QAR=X" in html
+

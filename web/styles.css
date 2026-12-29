@@ -562,6 +562,21 @@
   .metal-ans-card .l { font-size: 9.2px; color: var(--text-muted); text-transform: uppercase; letter-spacing: .35px; }
   .metal-ans-card .v { font-size: 13.5px; font-weight: 800; font-family: var(--font-mono); margin-top: 2px; }
   .metal-ans-card .s { font-size: 10px; color: var(--text-dim); margin-top: 1px; }
+  .metal-ans-card .tri-ccy { font-family: var(--font-mono); font-size: 9.8px; color: var(--text-dim); }
+  .purity-row {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 6px;
+    font-size: 10.6px; margin: 3px 0 2px; color: var(--text);
+  }
+  .purity-row b { color: var(--gold-bright); font-weight: 700; }
+  .lot-grid {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; margin-top: 8px;
+  }
+  .lot-chip {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 4px 7px;
+  }
+  .lot-lbl { font-size: 9.2px; color: var(--text-muted); text-transform: uppercase; letter-spacing: .3px; }
+  .lot-qar { font-size: 11px; font-weight: 700; color: var(--text); }
+  .lot-sub { font-size: 9.4px; color: var(--text-dim); }
   .gold-fold {
     margin-top: 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg);
   }

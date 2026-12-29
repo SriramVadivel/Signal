@@ -1,4 +1,4 @@
-"""Gold macro drivers, GOLDBEES.NS ETF, Gold:Silver Ratio (SI=F), and cached RSS news fetcher."""
+"""Gold macro drivers (Qatar-focused: QAR/USD/INR), GOLDBEES.NS ref, GSR (SI=F), and cached RSS news."""
 from __future__ import annotations
 
 import json
@@ -22,10 +22,11 @@ from .data import extract_ticker_df, load_ohlcv_cache, save_ohlcv_cache
 from .indicators import compute_signals, ema, pine_dmi, pine_rsi, rma, true_range
 
 _TROY_OZ_GRAMS = 31.1034768
+_QAR_PEG = 3.64  # Official Qatar Central Bank USD/QAR peg
 _METALS_CACHE_NAME = "metals_1d"
 _METALS_PERIOD = "2y"
 _METALS_SYMBOLS = [
-    "GC=F", "SI=F", "INR=X", "DX-Y.NYB", "^TNX", "CL=F", "^GSPC", "^VIX", "^NSEI", "HG=F",
+    "GC=F", "SI=F", "INR=X", "QAR=X", "DX-Y.NYB", "^TNX", "CL=F", "^GSPC", "^VIX", "^NSEI", "HG=F",
     "GOLDBEES.NS",
 ]
 
@@ -46,7 +47,7 @@ _FALLBACK_GOLD_NEWS: list[dict[str, Any]] = [
         "date": "2026-12-26",
         "cat": "USD & Yields",
         "sentiment": "bearish",
-        "summary": "A firm DXY acts as a near-term headwind for COMEX gold in USD terms, though INR weakness cushions domestic Indian prices.",
+        "summary": "A firm DXY acts as a near-term headwind for COMEX gold in USD and pegged QAR terms, though INR weakness cushions rupee-denominated value.",
         "url": "",
         "is_fallback": True,
     },
@@ -61,12 +62,12 @@ _FALLBACK_GOLD_NEWS: list[dict[str, Any]] = [
         "is_fallback": True,
     },
     {
-        "title": "India Customs Duty & GST Shape Domestic Landed Premium",
-        "source": "India Policy",
+        "title": "Qatar Charges 0% VAT on Gold Bullion vs India's Landed Tax Markup",
+        "source": "GCC Policy",
         "date": "2026-12-20",
-        "cat": "India / Policy",
-        "sentiment": "mixed",
-        "summary": "Physical gold in India trades above raw USD-to-INR spot once customs duty and GST are applied.",
+        "cat": "Policy / Tax",
+        "sentiment": "bullish",
+        "summary": "Qatar has no VAT or sales tax on investment gold bars/coins, keeping Doha retail close to USD/QAR spot plus a small dealer spread.",
         "url": "",
         "is_fallback": True,
     },
@@ -317,7 +318,7 @@ def _load_metals_frames() -> dict[str, pd.DataFrame]:
     ttl_s = config.METALS_CACHE_TTL_MIN * 60
     if not config.FULL_REFRESH and ttl_s > 0:
         cached, meta = load_ohlcv_cache(_METALS_CACHE_NAME, _METALS_PERIOD)
-        if cached and meta.get("saved_at"):
+        if cached and "QAR=X" in cached and meta.get("saved_at"):
             try:
                 saved_at = datetime.fromisoformat(str(meta["saved_at"]))
                 age_s = (datetime.now(timezone.utc) - saved_at).total_seconds()
@@ -352,7 +353,7 @@ def _load_metals_frames() -> dict[str, pd.DataFrame]:
 
 
 def fetch_metals_data() -> dict[str, Any] | None:
-    """Fetch live Gold, Gold/Silver ratio (SI=F), macro drivers, GOLDBEES.NS ETF & cached news headlines."""
+    """Fetch live Gold, Gold/Silver ratio (SI=F), QAR/INR FX, macro drivers, GOLDBEES.NS & cached news."""
     if not config.FETCH_METALS:
         return None
     t0 = time.time()
@@ -362,11 +363,13 @@ def fetch_metals_data() -> dict[str, Any] | None:
         config.log.warning("Metals fetch incomplete (gold=False) — skipping metals update")
         return None
 
-    def _macro_entry(sym: str, label: str, unit: str) -> dict[str, Any]:
+    def _macro_entry(sym: str, label: str, unit: str, fallback_price: float | None = None) -> dict[str, Any]:
         df = frames.get(sym)
         if df is None or df.empty:
-            return {"label": label, "ticker": sym, "price": None, "chg_1d": None, "chg_1m": None, "chg_3m": None, "unit": unit}
+            return {"label": label, "ticker": sym, "price": fallback_price, "chg_1d": None, "chg_1m": None, "chg_3m": None, "unit": unit}
         c = df["Close"].dropna()
+        if c.empty:
+            return {"label": label, "ticker": sym, "price": fallback_price, "chg_1d": None, "chg_1m": None, "chg_3m": None, "unit": unit}
         return {
             "label": label,
             "ticker": sym,
@@ -407,6 +410,8 @@ def fetch_metals_data() -> dict[str, Any] | None:
 
     gold_news, gold_is_fb = _load_news_cached()
     now_ist = datetime.now(timezone.utc).astimezone(config.IST).strftime("%Y-%m-%d %H:%M")
+    usd_qar = _macro_entry("QAR=X", "USD / QAR (Peg)", "QAR", fallback_price=_QAR_PEG)
+    usd_inr = _macro_entry("INR=X", "USD / INR", "₹")
 
     result = {
         "updated_ist": now_ist,
@@ -414,7 +419,8 @@ def fetch_metals_data() -> dict[str, Any] | None:
         "troy_oz_g": _TROY_OZ_GRAMS,
         "india_duty_pct": config.METALS_INDIA_DUTY_PCT,
         "india_gst_pct": config.METALS_INDIA_GST_PCT,
-        "usd_inr": _macro_entry("INR=X", "USD / INR", "₹"),
+        "usd_qar": usd_qar,
+        "usd_inr": usd_inr,
         "gsr": {
             "current": gsr_cur,
             "chg_1d": gsr_chg_1d,
@@ -427,7 +433,8 @@ def fetch_metals_data() -> dict[str, Any] | None:
         "macro": {
             "dxy": _macro_entry("DX-Y.NYB", "US Dollar Index (DXY)", ""),
             "us10y": _macro_entry("^TNX", "US 10Y Treasury Yield", "%"),
-            "inr": _macro_entry("INR=X", "USD / INR", "₹"),
+            "qar": usd_qar,
+            "inr": usd_inr,
             "crude": _macro_entry("CL=F", "WTI Crude Oil", "$"),
             "spx": _macro_entry("^GSPC", "S&P 500", ""),
             "vix": _macro_entry("^VIX", "CBOE VIX (Fear)", ""),
@@ -442,9 +449,10 @@ def fetch_metals_data() -> dict[str, Any] | None:
         },
     }
     config.log.info(
-        "Fetched gold data in %.1fs | Gold $%.1f | GSR %.2f | USD/INR %.2f | News G:%d%s",
+        "Fetched gold data in %.1fs | Gold $%.1f | GSR %.2f | USD/QAR %.3f | USD/INR %.2f | News G:%d%s",
         time.time() - t0, gold_stats["price_usd"], gsr_cur,
-        result["usd_inr"]["price"] or 0.0,
+        usd_qar["price"] or _QAR_PEG,
+        usd_inr["price"] or 0.0,
         len(gold_news), " (fallback)" if gold_is_fb else "",
     )
     return result

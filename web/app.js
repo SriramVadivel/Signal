@@ -16,7 +16,7 @@
   const LS_SCORE = "signal_score_cfg_v1";
   const LS_BTSL = "signal_bt_sl_v1";
   const LS_WL = "signal_watchlist_v1";
-  const LS_METALS = "signal_metals_v1";
+  const LS_METALS = "signal_metals_v2";
 
   const LIVE_MAP = new Map();
   for (const r of (D.screener || [])) LIVE_MAP.set(r.t, r);
@@ -99,14 +99,46 @@
   function saveWatchlist() { localStorage.setItem(LS_WL, JSON.stringify([...state.watchlist].sort())); }
   function defaultMetalsCfg() {
     return {
-      gold: { targetG: 1000, currentG: 0, avgPrice: "", sipInr: 25000, priceMode: "landed", customRate: "", dutyPct: 15, gstPct: 3 },
+      gold: {
+        targetG: 1000,
+        currentG: 0,
+        avgBuyQar: "",
+        sipQar: 1500,
+        priceMode: "qatar",
+        spreadPct: 1.5,
+        customRateQar: "",
+        purity: "24k",
+        indiaDutyPct: 15,
+        indiaGstPct: 3,
+      },
     };
   }
   function loadMetalsCfg() {
     const def = defaultMetalsCfg();
     try {
-      const p = JSON.parse(localStorage.getItem(LS_METALS) || "{}");
-      return { gold: { ...def.gold, ...(p.gold || {}) } };
+      const rawV2 = localStorage.getItem(LS_METALS);
+      if (rawV2) {
+        const p = JSON.parse(rawV2);
+        const g = p.gold || {};
+        const mode = ["qatar", "spot", "custom"].includes(g.priceMode) ? g.priceMode : "qatar";
+        const purity = ["24k", "22k", "21k", "18k"].includes(g.purity) ? g.purity : "24k";
+        return { gold: { ...def.gold, ...g, priceMode: mode, purity } };
+      }
+      const rawV1 = localStorage.getItem("signal_metals_v1");
+      if (rawV1) {
+        const p1 = JSON.parse(rawV1);
+        const g1 = p1.gold || {};
+        const migrated = {
+          ...def.gold,
+          targetG: Number(g1.targetG) > 0 ? Number(g1.targetG) : def.gold.targetG,
+          currentG: Number(g1.currentG) >= 0 ? Number(g1.currentG) : def.gold.currentG,
+          indiaDutyPct: g1.dutyPct != null && g1.dutyPct !== "" ? Number(g1.dutyPct) : def.gold.indiaDutyPct,
+          indiaGstPct: g1.gstPct != null && g1.gstPct !== "" ? Number(g1.gstPct) : def.gold.indiaGstPct,
+        };
+        localStorage.setItem(LS_METALS, JSON.stringify({ gold: migrated }));
+        return { gold: migrated };
+      }
+      return def;
     } catch { return def; }
   }
   function saveMetalsCfg() { localStorage.setItem(LS_METALS, JSON.stringify(state.metalsCfg)); }
@@ -133,11 +165,23 @@
   const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
   const safeUrl = u => { const s = String(u ?? "").trim(); return /^https?:\/\//i.test(s) ? s : ""; };
   const num = (v, d = 2) => (v == null || isNaN(v)) ? "—" : Number(v).toLocaleString("en-IN", { minimumFractionDigits: d, maximumFractionDigits: d });
-  const inr = (v, showSign = false) => {
+  const inr = (v, showSign = false, d = 2) => {
     if (v == null || isNaN(v)) return "—";
-    const s = Math.abs(v).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const s = Math.abs(v).toLocaleString("en-IN", { minimumFractionDigits: d, maximumFractionDigits: d });
     const sign = v < 0 ? "-" : (showSign && v > 0 ? "+" : "");
     return sign + "₹" + s;
+  };
+  const qar = (v, showSign = false, d = 2) => {
+    if (v == null || isNaN(v)) return "—";
+    const s = Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+    const sign = v < 0 ? "-" : (showSign && v > 0 ? "+" : "");
+    return sign + "QAR " + s;
+  };
+  const usd = (v, d = 2, showSign = false) => {
+    if (v == null || isNaN(v)) return "—";
+    const s = Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+    const sign = v < 0 ? "-" : (showSign && v > 0 ? "+" : "");
+    return sign + "$" + s;
   };
   const pct = (v, d = 2, showSign = true) => (v == null || isNaN(v)) ? "—" : ((showSign && v > 0) ? "+" : "") + Number(v).toFixed(d) + "%";
   const pctRaw = (v, d = 1) => (v == null || isNaN(v)) ? "—" : (Number(v) * 100).toFixed(d) + "%";
@@ -1321,14 +1365,22 @@
     document.getElementById("tr-log-table").innerHTML = head + `<tbody>${body || `<tr><td colspan="13" class="muted" style="padding:24px;">No trades logged yet.</td></tr>`}</tbody>`;
   }
 
-  // ---------------- PAGES 6 & 7: GOLD & SILVER ACCUMULATION TERMINAL ----------------
+  // ---------------- PAGE 4: GOLD ACCUMULATION TERMINAL (QATAR · QAR / USD / INR) ----------------
   const TROY_OZ_G = 31.1034768;
+  const QAR_PEG = 3.64;
+  const GOLD_PURITY = {
+    "24k": { label: "24K", full: "24K (999)", factor: 1.0 },
+    "22k": { label: "22K", full: "22K (916)", factor: 22 / 24 },
+    "21k": { label: "21K", full: "21K (875)", factor: 21 / 24 },
+    "18k": { label: "18K", full: "18K (750)", factor: 18 / 24 },
+  };
   const DEFAULT_METALS = {
     updated_ist: "2026-12-27 23:30",
     source: "snapshot",
     troy_oz_g: TROY_OZ_G,
     india_duty_pct: 15,
     india_gst_pct: 3,
+    usd_qar: { label: "USD / QAR (Peg)", ticker: "QAR=X", price: QAR_PEG, chg_1d: 0, chg_1m: 0, chg_3m: 0, unit: "QAR" },
     usd_inr: { price: 92.88, chg_1d: 0.12, chg_1m: 0.85, chg_3m: 1.65, unit: "₹" },
     gsr: {
       current: 85.8, chg_1d: 0.42, avg_1y: 71.4, min_1y: 43.2, max_1y: 89.6,
@@ -1356,6 +1408,7 @@
     macro: {
       dxy: { label: "US Dollar Index (DXY)", ticker: "DX-Y.NYB", price: 106.09, chg_1d: 0.14, chg_1m: 1.85, chg_3m: 3.4, unit: "" },
       us10y: { label: "US 10Y Treasury Yield", ticker: "^TNX", price: 5.02, chg_1d: 0.03, chg_1m: 0.28, chg_3m: 0.54, unit: "%" },
+      qar: { label: "USD / QAR (Peg)", ticker: "QAR=X", price: QAR_PEG, chg_1d: 0, chg_1m: 0, chg_3m: 0, unit: "QAR" },
       inr: { label: "USD / INR", ticker: "INR=X", price: 92.88, chg_1d: 0.12, chg_1m: 0.85, chg_3m: 1.65, unit: "₹" },
       crude: { label: "WTI Crude Oil", ticker: "CL=F", price: 74.2, chg_1d: 0.45, chg_1m: 2.1, chg_3m: 4.0, unit: "$" },
       spx: { label: "S&P 500", ticker: "^GSPC", price: 7430.93, chg_1d: 0.28, chg_1m: 2.3, chg_3m: 5.8, unit: "" },
@@ -1368,7 +1421,7 @@
         { title: "Higher-for-Longer Fed Policy Pressures Non-Yielding Bullion", source: "Macro Briefing", date: "2026-12-27", cat: "Fed & Rates", sentiment: "bearish", summary: "", url: "", is_fallback: true },
         { title: "US Dollar Index Near Multi-Month Highs (~106) Weighs on Spot Gold", source: "Macro Briefing", date: "2026-12-26", cat: "USD & Yields", sentiment: "bearish", summary: "", url: "", is_fallback: true },
         { title: "Emerging-Market Central Banks Continue Sovereign Gold Accumulation", source: "World Gold Council", date: "2026-12-22", cat: "Central Banks", sentiment: "bullish", summary: "", url: "", is_fallback: true },
-        { title: "India Customs Duty at 15% + 3% GST Supports Domestic Landed Premium", source: "India Policy", date: "2026-12-20", cat: "India / Policy", sentiment: "mixed", summary: "", url: "", is_fallback: true },
+        { title: "Qatar Charges 0% VAT on Gold Bullion vs India's Landed Tax Markup", source: "GCC Policy", date: "2026-12-20", cat: "Policy / Tax", sentiment: "bullish", summary: "", url: "", is_fallback: true },
       ],
     },
   };
@@ -1379,12 +1432,49 @@
     return DEFAULT_METALS;
   }
 
-  function metalInrPerGram(priceUsd, inrRate, dutyPct, gstPct, mode, customRate) {
-    const raw = (priceUsd > 0 && inrRate > 0) ? (priceUsd / TROY_OZ_G) * inrRate : 0;
-    const landed = raw * (1 + (Number(dutyPct) || 0) / 100) * (1 + (Number(gstPct) || 0) / 100);
-    if (mode === "spot") return { eff: raw, raw, landed };
-    if (mode === "custom" && Number(customRate) > 0) return { eff: Number(customRate), raw, landed };
-    return { eff: landed, raw, landed };
+  function calcGoldRates(priceUsd, usdQar, usdInr, spreadPct, purityKey, mode, customRateQar, indiaDutyPct, indiaGstPct) {
+    const pInfo = GOLD_PURITY[purityKey] || GOLD_PURITY["24k"];
+    const pf = pInfo.factor;
+    const fxQar = usdQar > 0 ? usdQar : QAR_PEG;
+    const fxInr = usdInr > 0 ? usdInr : 92.88;
+    const qarInr = fxInr / fxQar;
+    const spread = Math.max(0, Number(spreadPct) || 0);
+    const duty = Math.max(0, Number(indiaDutyPct) || 0);
+    const gst = Math.max(0, Number(indiaGstPct) || 0);
+
+    const spot24Usd = priceUsd > 0 ? priceUsd / TROY_OZ_G : 0;
+    const rawUsd = spot24Usd * pf;
+    const rawQar = rawUsd * fxQar;
+    const rawInr = rawUsd * fxInr;
+    const qatarRetailQar = rawQar * (1 + spread / 100);
+    const customQar = Number(customRateQar) || 0;
+
+    const effQar = mode === "spot" ? rawQar : (mode === "custom" && customQar > 0 ? customQar : qatarRetailQar);
+    const effUsd = effQar / fxQar;
+    const effInr = effQar * qarInr;
+
+    const indiaLandedInr = rawInr * (1 + duty / 100) * (1 + gst / 100);
+    const indiaLandedQar = indiaLandedInr / qarInr;
+    const savingsInr = indiaLandedInr - effInr;
+    const savingsPct = indiaLandedInr > 0 ? (savingsInr / indiaLandedInr) * 100 : 0;
+
+    const purityRatesQar = {};
+    for (const [k, info] of Object.entries(GOLD_PURITY)) {
+      const kRaw = spot24Usd * info.factor * fxQar;
+      purityRatesQar[k] = mode === "spot" ? kRaw : (mode === "custom" && customQar > 0 ? customQar * (info.factor / pf) : kRaw * (1 + spread / 100));
+    }
+    return {
+      effQar, effUsd, effInr,
+      rawQar, rawUsd, rawInr,
+      qatarRetailQar,
+      indiaLandedInr, indiaLandedQar,
+      savingsInr, savingsPct,
+      qarInr, fxQar, fxInr,
+      purityKey: pInfo.label.toLowerCase(), purityLabel: pInfo.label, purityFull: pInfo.full, purityFactor: pf,
+      purityRatesQar,
+      spreadPct: spread,
+      indiaMarkupPct: ((1 + duty / 100) * (1 + gst / 100) - 1) * 100,
+    };
   }
 
   function computeAccumulationScore(_metal, m, gsr, macro) {
@@ -1521,7 +1611,7 @@
 
         <div class="metal-split">
           <div class="panel">
-            <h3>Planner <span class="muted" style="font-weight:400;">localStorage</span></h3>
+            <h3>Planner · Qatar <span class="muted" style="font-weight:400;">localStorage · 0% VAT</span></h3>
             <div class="trade-form-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;align-items:start;">
               <div class="field">
                 <label>Target (g)</label>
@@ -1533,37 +1623,50 @@
                 <input type="number" min="0" step="1" class="mono" data-m-in="gold|currentG" value="${esc(cfg.currentG)}">
               </div>
               <div class="field">
-                <label>Avg Buy (₹/g)</label>
-                <input type="number" min="0" step="1" class="mono" placeholder="Optional" data-m-in="gold|avgPrice" value="${esc(cfg.avgPrice)}">
+                <label>Avg Buy (QAR/g)</label>
+                <input type="number" min="0" step="0.5" class="mono" placeholder="Optional" data-m-in="gold|avgBuyQar" value="${esc(cfg.avgBuyQar)}">
               </div>
               <div class="field">
-                <label>Monthly SIP (₹)</label>
-                <input type="number" min="500" step="1000" class="mono" data-m-in="gold|sipInr" value="${esc(cfg.sipInr)}">
+                <label>Monthly SIP (QAR)</label>
+                <input type="number" min="100" step="250" class="mono" data-m-in="gold|sipQar" value="${esc(cfg.sipQar)}">
               </div>
             </div>
             <details class="gold-fold">
-              <summary><span>Price Basis &amp; Tax Settings</span><span class="mono" id="m-basis-lbl"></span></summary>
+              <summary><span>Basis, Purity &amp; India Ref</span><span class="mono" id="m-basis-lbl"></span></summary>
               <div class="gold-fold-body">
                 <div class="trade-form-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;">
                   <div class="field">
                     <label>Price Basis</label>
                     <select data-m-in="gold|priceMode">
-                      <option value="landed" ${cfg.priceMode === "landed" ? "selected" : ""}>India Landed</option>
-                      <option value="spot" ${cfg.priceMode === "spot" ? "selected" : ""}>Raw Spot</option>
-                      <option value="custom" ${cfg.priceMode === "custom" ? "selected" : ""}>Custom Rate</option>
+                      <option value="qatar" ${cfg.priceMode === "qatar" ? "selected" : ""}>Qatar Retail (Spot+Spread)</option>
+                      <option value="spot" ${cfg.priceMode === "spot" ? "selected" : ""}>Raw Spot (0% spread)</option>
+                      <option value="custom" ${cfg.priceMode === "custom" ? "selected" : ""}>Custom Dealer (QAR/g)</option>
                     </select>
                   </div>
                   <div class="field">
-                    <label>Custom Rate (₹/g)</label>
-                    <input type="number" min="0" step="1" class="mono" placeholder="If Custom" data-m-in="gold|customRate" value="${esc(cfg.customRate)}">
+                    <label>Purity (Doha Souq)</label>
+                    <select data-m-in="gold|purity">
+                      <option value="24k" ${cfg.purity === "24k" ? "selected" : ""}>24K (999 Bullion)</option>
+                      <option value="22k" ${cfg.purity === "22k" ? "selected" : ""}>22K (916 Jewellery)</option>
+                      <option value="21k" ${cfg.purity === "21k" ? "selected" : ""}>21K (875 Gulf Std)</option>
+                      <option value="18k" ${cfg.purity === "18k" ? "selected" : ""}>18K (750)</option>
+                    </select>
                   </div>
                   <div class="field">
-                    <label>Import Duty (%)</label>
-                    <input type="number" min="0" max="50" step="0.5" class="mono" data-m-in="gold|dutyPct" value="${esc(cfg.dutyPct)}">
+                    <label>Dealer Spread (%)</label>
+                    <input type="number" min="0" max="15" step="0.25" class="mono" data-m-in="gold|spreadPct" value="${esc(cfg.spreadPct)}">
                   </div>
                   <div class="field">
-                    <label>GST (%)</label>
-                    <input type="number" min="0" max="28" step="0.5" class="mono" data-m-in="gold|gstPct" value="${esc(cfg.gstPct)}">
+                    <label>Custom Rate (QAR/g)</label>
+                    <input type="number" min="0" step="0.5" class="mono" placeholder="If Custom" data-m-in="gold|customRateQar" value="${esc(cfg.customRateQar)}">
+                  </div>
+                  <div class="field">
+                    <label>India Duty Ref (%)</label>
+                    <input type="number" min="0" max="50" step="0.5" class="mono" data-m-in="gold|indiaDutyPct" value="${esc(cfg.indiaDutyPct)}">
+                  </div>
+                  <div class="field">
+                    <label>India GST Ref (%)</label>
+                    <input type="number" min="0" max="28" step="0.5" class="mono" data-m-in="gold|indiaGstPct" value="${esc(cfg.indiaGstPct)}">
                   </div>
                 </div>
               </div>
@@ -1584,99 +1687,126 @@
     const m = data.gold || {};
     const gsr = data.gsr || {};
     const macro = data.macro || {};
-    const inrRate = (data.usd_inr && data.usd_inr.price) || (macro.inr && macro.inr.price) || 92.88;
+    const fxQarRaw = (data.usd_qar && data.usd_qar.price) || (macro.qar && macro.qar.price) || QAR_PEG;
+    const fxInrRaw = (data.usd_inr && data.usd_inr.price) || (macro.inr && macro.inr.price) || 92.88;
     const cfg = state.metalsCfg.gold;
 
-    const pxObj = metalInrPerGram(m.price_usd || 0, inrRate, cfg.dutyPct, cfg.gstPct, cfg.priceMode, cfg.customRate);
-    const effRate = pxObj.eff || 0;
+    const r = calcGoldRates(
+      m.price_usd || 0, fxQarRaw, fxInrRaw,
+      cfg.spreadPct, cfg.purity, cfg.priceMode, cfg.customRateQar,
+      cfg.indiaDutyPct, cfg.indiaGstPct
+    );
+    const effQar = r.effQar, effUsd = r.effUsd, effInr = r.effInr;
     const targetG = Math.max(0, Number(cfg.targetG) || 0);
     const currentG = Math.max(0, Number(cfg.currentG) || 0);
     const remG = Math.max(0, targetG - currentG);
     const progPct = targetG > 0 ? Math.min(100, (currentG / targetG) * 100) : 0;
-    const avgBuy = Number(cfg.avgPrice) > 0 ? Number(cfg.avgPrice) : 0;
-    const sipInr = Math.max(0, Number(cfg.sipInr) || 0);
+    const avgBuyQar = Number(cfg.avgBuyQar) > 0 ? Number(cfg.avgBuyQar) : 0;
+    const sipQar = Math.max(0, Number(cfg.sipQar) || 0);
 
-    const curValInr = currentG * effRate;
-    const remCostInr = remG * effRate;
-    const remCostUsd = inrRate > 0 ? remCostInr / inrRate : 0;
-    const unrealized = (currentG > 0 && avgBuy > 0) ? (curValInr - currentG * avgBuy) : null;
+    const curValQar = currentG * effQar;
+    const curValUsd = currentG * effUsd;
+    const curValInr = currentG * effInr;
+    const remCostQar = remG * effQar;
+    const remCostUsd = remG * effUsd;
+    const remCostInr = remG * effInr;
+    const unrlQar = (currentG > 0 && avgBuyQar > 0) ? (curValQar - currentG * avgBuyQar) : null;
+    const unrlUsd = unrlQar != null ? unrlQar / r.fxQar : null;
+    const unrlInr = unrlQar != null ? unrlQar * r.qarInr : null;
 
     const acc = computeAccumulationScore("gold", m, gsr, macro);
     const recTrancheG = remG > 0 ? Math.max(1, Math.round(remG * (acc.tranchePct / 100))) : 0;
-    const recTrancheInr = recTrancheG * effRate;
-    const sipGramsMo = effRate > 0 ? sipInr / effRate : 0;
+    const recTrancheQar = recTrancheG * effQar;
+    const recTrancheUsd = recTrancheG * effUsd;
+    const recTrancheInr = recTrancheG * effInr;
+    const sipGramsMo = effQar > 0 ? sipQar / effQar : 0;
+    const sipUsdMo = sipQar / r.fxQar;
+    const sipInrMo = sipQar * r.qarInr;
     const sipMonths = (remG > 0 && sipGramsMo > 0) ? Math.ceil(remG / sipGramsMo) : 0;
-    const newBlendedAvg = (currentG > 0 && avgBuy > 0 && recTrancheG > 0)
-      ? ((currentG * avgBuy + recTrancheG * effRate) / (currentG + recTrancheG))
-      : effRate;
+    const newBlendedAvgQar = (currentG > 0 && avgBuyQar > 0 && recTrancheG > 0)
+      ? ((currentG * avgBuyQar + recTrancheG * effQar) / (currentG + recTrancheG))
+      : effQar;
 
     const isLive = data.source === "live";
     const srcBadge = `<span class="metal-src-pill ${isLive ? "live" : "snap"}">${isLive ? "● LIVE" : "SNAPSHOT"}</span>`;
-    const priceModeLbl = cfg.priceMode === "spot" ? "Spot" : (cfg.priceMode === "custom" && Number(cfg.customRate) > 0 ? "Custom" : `Landed ${cfg.dutyPct}%+${cfg.gstPct}%`);
+    const priceModeLbl = cfg.priceMode === "spot"
+      ? "Spot"
+      : (cfg.priceMode === "custom" && Number(cfg.customRateQar) > 0 ? "Custom" : `Spot+${r.spreadPct}%`);
     const basisEl = document.getElementById("m-basis-lbl");
-    if (basisEl) basisEl.textContent = priceModeLbl;
+    if (basisEl) basisEl.textContent = `${priceModeLbl} · ${r.purityLabel}`;
     const sig = m.signal || {};
     const etf = m.etf || {};
 
     // 1. Compact Header Strip
     document.getElementById("m-hero-gold").innerHTML = `
       <div class="metal-hero">
-        <h2><span class="metal-dot gold" style="width:9px;height:9px;"></span>Gold ${srcBadge} <span class="mono dim" style="font-size:12px;font-weight:500;">$${num(m.price_usd, 2)}/oz (${pct(m.chg_1d)}) · ₹${num(effRate, 2)}/g (${priceModeLbl}) · ${esc(data.updated_ist || "—")} IST</span></h2>
+        <h2><span class="metal-dot gold" style="width:9px;height:9px;"></span>Gold · Qatar ${srcBadge} <span class="mono dim" style="font-size:11.5px;font-weight:500;">${usd(m.price_usd, 2)}/oz (${pct(m.chg_1d)}) · ${qar(effQar, false, 2)}/g · ${usd(effUsd, 2)}/g · ${inr(effInr, false, 0)}/g · ${esc(r.purityLabel)} (${esc(priceModeLbl)}) · ${esc(data.updated_ist || "—")} IST</span></h2>
         <div class="verdict-box">
           <span class="verdict-pill ${acc.cls}" title="${esc(acc.summary)}">${esc(acc.verdict)} · ${acc.total}/100</span>
         </div>
       </div>`;
 
-    // 2. Compact 6-KPI Strip (with inline progress bar)
+    // 2. Compact 6-KPI Strip (Qatar rate, Spot, India comparison, 52W, RSI/Signal, Goal+FX)
     const gsrVal = gsr.current ?? 0;
-    const gsrLabel = gsrVal >= 80 ? "High" : (gsrVal <= 60 ? "Gold Cheap" : "Balanced");
-    const gsrCls = gsrVal <= 60 ? "pos" : gsrVal >= 80 ? "warn" : "dim";
+    const saveCls = r.savingsPct >= 0 ? "pos" : "neg";
+    const saveWord = r.savingsPct >= 0 ? "Save" : "Markup";
     document.getElementById("m-kpis-gold").innerHTML = `
-      <div class="kpi"><div class="kpi-label">Spot (GC=F)</div><div class="kpi-val" style="color:${accent};">$${num(m.price_usd, 2)}</div><div class="kpi-sub"><span style="white-space:nowrap;">1D <span class="${clsPnL(m.chg_1d)}">${pct(m.chg_1d)}</span></span> · <span style="white-space:nowrap;">1M <span class="${clsPnL(m.chg_1m)}">${pct(m.chg_1m)}</span></span> · <span style="white-space:nowrap;">1Y <span class="${clsPnL(m.chg_1y)}">${pct(m.chg_1y, 1)}</span></span></div></div>
-      <div class="kpi"><div class="kpi-label">India (${priceModeLbl})</div><div class="kpi-val">₹${num(effRate, 2)}/g</div><div class="kpi-sub">10g: ${inr(effRate * 10)} · FX ₹${num(inrRate, 2)}</div></div>
-      <div class="kpi"><div class="kpi-label">vs 52W High</div><div class="kpi-val ${clsPnL(m.dd_52w)}">${pct(m.dd_52w, 1)}</div><div class="kpi-sub">$${num(m.low_52w, 0)} – $${num(m.high_52w, 0)}</div></div>
-      <div class="kpi"><div class="kpi-label">RSI(14) &amp; Signal</div><div class="kpi-val">${m.rsi14 != null ? m.rsi14.toFixed(1) : "—"} <span class="sig-pill ${sigClass(sig.s)}" style="vertical-align:middle;">${esc(sigText(sig.s))}</span></div><div class="kpi-sub">${esc(etf.ticker || "GOLDBEES")}: ₹${num(etf.price, 2)} (${esc(sigText(etf.s))})</div></div>
-      <div class="kpi"><div class="kpi-label">Gold : Silver Ratio</div><div class="kpi-val ${gsrCls}">${gsrVal > 0 ? gsrVal.toFixed(1) + "×" : "—"}</div><div class="kpi-sub">${gsrLabel} · 1Y avg ${gsr.avg_1y != null ? gsr.avg_1y.toFixed(1) + "×" : "—"}</div></div>
-      <div class="kpi"><div class="kpi-label">Goal (${currentG.toLocaleString("en-IN")}/${targetG.toLocaleString("en-IN")}g)</div><div class="kpi-val" style="color:${accent};">${progPct.toFixed(1)}%</div><div class="metal-prog-track"><div class="metal-prog-fill gold" style="width:${progPct.toFixed(1)}%;"></div></div></div>`;
+      <div class="kpi"><div class="kpi-label">Qatar (${esc(priceModeLbl)} · ${esc(r.purityLabel)})</div><div class="kpi-val" style="color:${accent};">${qar(effQar, false, 2)}<span class="muted" style="font-size:11px;font-weight:500;">/g</span></div><div class="kpi-sub">${usd(effUsd, 2)}/g · ${inr(effInr, false, 0)}/g · <span style="white-space:nowrap;">10g ${qar(effQar * 10, false, 0)}</span></div></div>
+      <div class="kpi"><div class="kpi-label">Spot (GC=F · 24K)</div><div class="kpi-val">${usd(m.price_usd, 2)}</div><div class="kpi-sub"><span style="white-space:nowrap;">1D <span class="${clsPnL(m.chg_1d)}">${pct(m.chg_1d)}</span></span> · <span style="white-space:nowrap;">1M <span class="${clsPnL(m.chg_1m)}">${pct(m.chg_1m)}</span></span> · <span style="white-space:nowrap;">1Y <span class="${clsPnL(m.chg_1y)}">${pct(m.chg_1y, 1)}</span></span></div></div>
+      <div class="kpi"><div class="kpi-label">vs India Landed (${esc(r.purityLabel)})</div><div class="kpi-val ${saveCls}">${saveWord} ${Math.abs(r.savingsPct).toFixed(1)}%</div><div class="kpi-sub">IN ${inr(r.indiaLandedInr, false, 0)}/g · <span style="white-space:nowrap;">Δ ${inr(r.savingsInr, true, 0)}/g</span> · <span style="white-space:nowrap;">0% QA VAT</span></div></div>
+      <div class="kpi"><div class="kpi-label">vs 52W High</div><div class="kpi-val ${clsPnL(m.dd_52w)}">${pct(m.dd_52w, 1)}</div><div class="kpi-sub">${usd(m.low_52w, 0)} – ${usd(m.high_52w, 0)} / oz</div></div>
+      <div class="kpi"><div class="kpi-label">RSI(14) &amp; Signal</div><div class="kpi-val">${m.rsi14 != null ? m.rsi14.toFixed(1) : "—"} <span class="sig-pill ${sigClass(sig.s)}" style="vertical-align:middle;">${esc(sigText(sig.s))}</span></div><div class="kpi-sub">${esc(etf.ticker || "GOLDBEES")}: ${inr(etf.price, false, 2)} (${esc(sigText(etf.s))})</div></div>
+      <div class="kpi"><div class="kpi-label">Goal (${currentG.toLocaleString("en-US")}/${targetG.toLocaleString("en-US")}g)</div><div class="kpi-val" style="color:${accent};">${progPct.toFixed(1)}%</div><div class="metal-prog-track"><div class="metal-prog-fill gold" style="width:${progPct.toFixed(1)}%;"></div></div><div class="kpi-sub" style="margin-top:3px;">1$=${num(r.fxQar, 2)} QAR · 1 QAR=₹${num(r.qarInr, 2)}</div></div>`;
 
-    // 3. Action Snapshot (all calculated values + merged volatility/returns/ADX)
+    // 3. Action Snapshot (QAR primary + USD & INR sub-lines)
+    const pr = r.purityRatesQar;
     document.getElementById("m-answer-gold").innerHTML = `
-      <h3>Snapshot <span class="muted" style="font-weight:400;">${remG.toLocaleString("en-IN")} g remaining · markup ~${(((1+(Number(cfg.dutyPct)||0)/100)*(1+(Number(cfg.gstPct)||0)/100)-1)*100).toFixed(1)}%</span></h3>
+      <h3>Snapshot <span class="muted" style="font-weight:400;">${remG.toLocaleString("en-US")} g left · 0% QA VAT vs ~${r.indiaMarkupPct.toFixed(1)}% IN tax</span></h3>
       <div class="metal-ans-grid">
         <div class="metal-ans-card">
           <div class="l">Holding Value</div>
-          <div class="v">${inr(curValInr)}</div>
-          <div class="s">${unrealized != null ? `P&amp;L <b class="${clsPnL(unrealized)}">${inr(unrealized, true)}</b>` : (currentG === 0 ? "0 g held" : "Set avg buy")}</div>
+          <div class="v">${qar(curValQar, false, 0)}</div>
+          <div class="s tri-ccy">${usd(curValUsd, 0)} · ${inr(curValInr, false, 0)}</div>
+          <div class="s">${unrlQar != null ? `P&amp;L <b class="${clsPnL(unrlQar)}">${qar(unrlQar, true, 0)}</b> <span class="dim">(${usd(unrlUsd, 0, true)} · ${inr(unrlInr, true, 0)})</span>` : (currentG === 0 ? "0 g held" : "Set avg buy (QAR/g)")}</div>
         </div>
         <div class="metal-ans-card">
           <div class="l">Cost Remaining</div>
-          <div class="v" style="color:${accent};">${inr(remCostInr)}</div>
-          <div class="s">≈ $${Math.round(remCostUsd).toLocaleString("en-IN")} USD</div>
+          <div class="v" style="color:${accent};">${qar(remCostQar, false, 0)}</div>
+          <div class="s tri-ccy">${usd(remCostUsd, 0)} · ${inr(remCostInr, false, 0)}</div>
+          <div class="s">${remG.toLocaleString("en-US")} g @ ${qar(effQar, false, 2)}/g</div>
         </div>
         <div class="metal-ans-card">
           <div class="l">Tranche (${acc.tranchePct}%)</div>
-          <div class="v pos">${inr(recTrancheInr)}</div>
-          <div class="s">${recTrancheG.toLocaleString("en-IN")} g · Avg ₹${num(newBlendedAvg, 0)}</div>
+          <div class="v pos">${qar(recTrancheQar, false, 0)}</div>
+          <div class="s tri-ccy">${usd(recTrancheUsd, 0)} · ${inr(recTrancheInr, false, 0)}</div>
+          <div class="s">${recTrancheG.toLocaleString("en-US")} g · Avg ${qar(newBlendedAvgQar, false, 1)}/g</div>
         </div>
         <div class="metal-ans-card">
-          <div class="l">SIP (${inr(sipInr)}/mo)</div>
+          <div class="l">SIP (${qar(sipQar, false, 0)}/mo)</div>
           <div class="v">${num(sipGramsMo, 2)} g/mo</div>
+          <div class="s tri-ccy">${usd(sipUsdMo, 0)}/mo · ${inr(sipInrMo, false, 0)}/mo</div>
           <div class="s">${remG > 0 && sipMonths > 0 ? `~${sipMonths} mo (${(sipMonths/12).toFixed(1)}y)` : (remG === 0 ? "Goal hit" : "—")}</div>
         </div>
         <div class="metal-ans-card">
-          <div class="l">Dip Ladder (₹/g)</div>
-          <div class="v" style="font-size:12px;">${num(effRate, 0)} / ${num(effRate*0.95, 0)} / ${num(effRate*0.9, 0)}</div>
+          <div class="l">Dip Ladder (QAR/g)</div>
+          <div class="v" style="font-size:12px;">${num(effQar, 1)} / ${num(effQar*0.95, 1)} / ${num(effQar*0.9, 1)}</div>
+          <div class="s tri-ccy">$/oz: ${num(m.price_usd, 0)} / ${num((m.price_usd||0)*0.95, 0)} / ${num((m.price_usd||0)*0.9, 0)}</div>
           <div class="s">40% Now · 30% −5% · 30% −10%</div>
         </div>
         <div class="metal-ans-card">
-          <div class="l">Risk &amp; Trend</div>
-          <div class="v">${m.volatility_30d != null ? m.volatility_30d.toFixed(1) + "%" : "—"} <span class="muted" style="font-size:10px;">vol</span></div>
-          <div class="s">ATR ${m.atr_pct != null ? m.atr_pct.toFixed(2) + "%" : "—"} · ADX ${m.adx14 ?? "—"} · 3M <b class="${clsPnL(m.chg_3m)}">${pct(m.chg_3m, 1)}</b></div>
+          <div class="l">Doha Purity (QAR/g)</div>
+          <div class="purity-row mono">
+            <span><b>24K</b> ${num(pr["24k"], 1)}</span>
+            <span><b>22K</b> ${num(pr["22k"], 1)}</span>
+            <span><b>21K</b> ${num(pr["21k"], 1)}</span>
+            <span><b>18K</b> ${num(pr["18k"], 1)}</span>
+          </div>
+          <div class="s">Vol ${m.volatility_30d != null ? m.volatility_30d.toFixed(1) + "%" : "—"} · ATR ${m.atr_pct != null ? m.atr_pct.toFixed(2) + "%" : "—"} · ADX ${m.adx14 ?? "—"} · 3M <b class="${clsPnL(m.chg_3m)}">${pct(m.chg_3m, 1)}</b></div>
         </div>
       </div>`;
 
     const scenG = remG > 0 ? remG : targetG || 1000;
-    const scenCost = scenG * effRate;
+    const scenCostQar = scenG * effQar;
     const highUpsidePct = (m.high_52w && m.price_usd > 0) ? ((m.high_52w / m.price_usd) - 1) * 100 : 30;
     const scenarios = [
       { lbl: "Bear (−15%)", chg: -15 },
@@ -1685,20 +1815,34 @@
       { lbl: "Bull (+40%)", chg: 40 },
       { lbl: `52W High (${pct(highUpsidePct, 0)})`, chg: highUpsidePct },
     ];
-    const lotSizes = [1, 8, 10, 50, 100, 1000];
+    const lotSizes = [
+      { g: 1, lbl: "1g" },
+      { g: 8, lbl: "8g Sov." },
+      { g: 10, lbl: "10g" },
+      { g: 11.664, lbl: "1 Tola" },
+      { g: 100, lbl: "100g" },
+      { g: 1000, lbl: "1kg" },
+    ];
 
     const driverRow = (key, corr, inv) => {
       const d = macro[key];
       if (!d) return "";
       const c1m = d.chg_1m ?? 0;
-      let imp = "neutral", impLbl = "FLAT";
+      let imp = "neutral", impLbl = key === "qar" && Math.abs(c1m) < 0.2 ? "PEG" : "FLAT";
       if (Math.abs(c1m) >= 0.4) {
         const upIsGood = !inv;
         imp = (c1m > 0 ? upIsGood : !upIsGood) ? "tailwind" : "headwind";
         impLbl = imp === "tailwind" ? "BULL" : "BEAR";
       }
-      const hl = (key === "dxy" || key === "us10y") ? "highlight" : "";
-      const valStr = d.price != null ? (d.unit === "₹" ? "₹" + num(d.price, 2) : d.unit === "$" ? "$" + num(d.price, 2) : d.unit === "%" ? num(d.price, 2) + "%" : d.unit === "$/lb" ? "$" + num(d.price, 2) : num(d.price, 2)) : "—";
+      const hl = (key === "dxy" || key === "us10y" || key === "qar") ? "highlight" : "";
+      const valStr = d.price != null
+        ? (d.unit === "QAR" ? "QAR " + num(d.price, 3)
+          : d.unit === "₹" ? "₹" + num(d.price, 2)
+          : d.unit === "$" ? "$" + num(d.price, 2)
+          : d.unit === "%" ? num(d.price, 2) + "%"
+          : d.unit === "$/lb" ? "$" + num(d.price, 2)
+          : num(d.price, 2))
+        : "—";
       return `<div class="macro-card ${hl}">
         <div class="macro-head"><span>${esc(d.label)}</span><span class="imp-badge ${imp}">${impLbl}</span></div>
         <div class="macro-val">${valStr}</div>
@@ -1706,14 +1850,14 @@
       </div>`;
     };
     const macroCardsHtml = [
+      driverRow("qar", "USD Peg", false),
+      driverRow("inr", "QAR/INR ₹" + num(r.qarInr, 2), false),
       driverRow("dxy", "Inverse", true),
       driverRow("us10y", "Inverse", true),
-      driverRow("inr", "+ INR", false),
       driverRow("crude", "Inflation", false),
       driverRow("vix", "Haven", false),
       driverRow("spx", "Alt risk", true),
       driverRow("nifty", "Alt eq.", true),
-      driverRow("copper", "Growth", false),
     ].join("");
 
     const gsrPinPct = Math.max(2, Math.min(98, ((gsrVal - 40) / (100 - 40)) * 100));
@@ -1753,7 +1897,7 @@
           <div class="chart-box" style="margin:0;">${buildMetalPriceSvg(m.history, m.sma50, m.sma200, accent, "Gold GC=F")}</div>
         </div>
         <div class="panel">
-          <h3>Gold : Silver Ratio <span class="mono" style="color:${gsrVal >= 80 ? "var(--buy)" : gsrVal <= 60 ? "#fbbf24" : "var(--text-dim)"};">${gsrVal > 0 ? gsrVal.toFixed(2) + "×" : "—"}</span></h3>
+          <h3>Gold : Silver Ratio <span class="mono" style="color:${gsrVal >= 80 ? "var(--buy)" : gsrVal <= 60 ? "#fbbf24" : "var(--text-dim)"};">${gsrVal > 0 ? gsrVal.toFixed(2) + "×" : "—"}</span> <span class="muted" style="font-weight:400;font-size:10px;">1Y avg ${gsr.avg_1y != null ? gsr.avg_1y.toFixed(1) + "×" : "—"}</span></h3>
           <div class="chart-box" style="margin:0;">${buildGsrSvg(gsr)}</div>
           <div class="gsr-zone-bar">
             <div class="gsr-z-gold" title="Gold cheap (<60×)"></div>
@@ -1773,28 +1917,33 @@
           ${factorsHtml}
         </div>
         <div class="panel">
-          <h3>Scenarios (${scenG.toLocaleString("en-IN")} g @ ₹${num(effRate, 0)}/g)</h3>
+          <h3>Scenarios (${scenG.toLocaleString("en-US")} g · ${esc(r.purityLabel)} @ ${qar(effQar, false, 1)}/g)</h3>
           <div class="table-wrap" style="border:none;">
             <table class="ind-grid-table">
-              <thead><tr><th class="left">Case</th><th class="right">₹/g</th><th class="right">Value</th><th class="right">P&amp;L</th></tr></thead>
+              <thead><tr><th class="left">Case</th><th class="right">QAR/g</th><th class="right">Value (QAR)</th><th class="right">USD</th><th class="right">INR</th><th class="right">P&amp;L (QAR)</th></tr></thead>
               <tbody>
                 ${scenarios.map(sc => {
-                  const p = effRate * (1 + sc.chg / 100);
-                  const v = scenG * p;
-                  const gl = v - scenCost;
-                  return `<tr><td class="left"><b>${esc(sc.lbl)}</b></td><td class="right mono">₹${num(p, 0)}</td><td class="right mono"><b>${inr(v)}</b></td><td class="right mono ${clsPnL(gl)}">${inr(gl, true)}</td></tr>`;
+                  const pQar = effQar * (1 + sc.chg / 100);
+                  const vQar = scenG * pQar;
+                  const vUsd = vQar / r.fxQar;
+                  const vInr = vQar * r.qarInr;
+                  const glQar = vQar - scenCostQar;
+                  return `<tr><td class="left"><b>${esc(sc.lbl)}</b></td><td class="right mono">${num(pQar, 1)}</td><td class="right mono"><b>${qar(vQar, false, 0)}</b></td><td class="right mono dim">${usd(vUsd, 0)}</td><td class="right mono dim">${inr(vInr, false, 0)}</td><td class="right mono ${clsPnL(glQar)}">${qar(glQar, true, 0)}</td></tr>`;
                 }).join("")}
               </tbody>
             </table>
           </div>
-          <div style="margin-top:6px;font-size:10.5px;" class="muted">
-            <b>Lots:</b> ${lotSizes.map(g => `<span class="mono" style="white-space:nowrap;">${g >= 1000 ? (g/1000)+"kg" : g+"g"} ${inr(g * effRate, false)}</span>`).join(" · ")}
+          <div class="lot-grid">
+            ${lotSizes.map(l => {
+              const lQ = l.g * effQar, lU = l.g * effUsd, lI = l.g * effInr;
+              return `<div class="lot-chip"><div class="lot-lbl">${esc(l.lbl)}</div><div class="lot-qar mono">${qar(lQ, false, l.g >= 100 ? 0 : 1)}</div><div class="lot-sub mono">${usd(lU, l.g >= 100 ? 0 : 1)} · ${inr(lI, false, 0)}</div></div>`;
+            }).join("")}
           </div>
         </div>
       </div>
 
       <div class="panel" style="margin-bottom:8px;">
-        <h3>Macro Drivers</h3>
+        <h3>Macro Drivers <span class="muted" style="font-weight:400;">USD/QAR Peg · QAR/INR Cross · Global Bullion</span></h3>
         <div class="macro-grid">${macroCardsHtml}</div>
       </div>
 
@@ -1805,32 +1954,36 @@
       </div>
 
       <details class="gold-fold">
-        <summary><span><b>Vehicles &amp; Accumulation Rules (India)</b> — ETF, Bars, FoF, SGB, Digital</span><span class="muted">5 options</span></summary>
+        <summary><span><b>Buying Gold in Qatar — Vehicles &amp; Rules</b> · 0% VAT · CBIC 2026 India Carry</span><span class="muted">5 options</span></summary>
         <div class="gold-fold-body">
           <div class="gold-tips">
-            <span class="gold-tip"><b>Core:</b> 70% SIP / 30% dip cash</span>
-            <span class="gold-tip"><b>Cap:</b> 5–15% of net worth</span>
-            <span class="gold-tip"><b>Avoid:</b> Jewellery (10–25% making)</span>
-            <span class="gold-tip"><b>Trigger:</b> GOLDBEES.NS ${esc(sigText(etf.s))} (B:${etf.bs ?? "—"}/S:${etf.ss ?? "—"})</span>
+            <span class="gold-tip"><b>0% Tax:</b> No VAT / bullion duty in Qatar</span>
+            <span class="gold-tip"><b>Peg:</b> 1 USD = ${num(r.fxQar, 2)} QAR (1 QAR = ₹${num(r.qarInr, 2)})</span>
+            <span class="gold-tip"><b>Proof:</b> Keep assay card &amp; invoice for resale/customs</span>
+            <span class="gold-tip"><b>India 2026:</b> &gt;1yr abroad: 40g F / 20g others <b>jewellery</b>; 0g bars/coins</span>
+            <span class="gold-tip"><b>Rule:</b> 70% SIP / 30% dips · 5–15% cap</span>
+            <span class="gold-tip"><b>Ref:</b> GOLDBEES.NS ${esc(sigText(etf.s))} (B:${etf.bs ?? "—"}/S:${etf.ss ?? "—"})</span>
           </div>
           <div class="table-wrap" style="border:none;">
             <table class="ind-grid-table">
-              <thead><tr><th class="left">Vehicle</th><th>Purity</th><th>Fees / Spread</th><th>Liquidity</th><th>Storage</th><th class="left">Best For</th></tr></thead>
+              <thead><tr><th class="left">Vehicle</th><th>Purity</th><th>Fees / Spread</th><th>Venue / Liquidity</th><th>Storage</th><th class="left">Best For</th></tr></thead>
               <tbody>
-                <tr><td class="left"><b>GOLDBEES.NS ETF</b></td><td>99.5%</td><td class="pos">~0.8% ER</td><td class="pos">NSE</td><td class="pos">Demat</td><td class="left">Core liquid SIP &amp; dips</td></tr>
-                <tr><td class="left"><b>999 Bars / Coins</b></td><td>99.9% BIS</td><td class="warn">2–5% + 3% GST</td><td class="warn">Dealer</td><td class="warn">Locker</td><td class="left">Physical hedge</td></tr>
-                <tr><td class="left"><b>Gold MF FoF</b></td><td>Tracks ETF</td><td class="dim">~0.5–1.0% ER</td><td class="pos">T+2 NAV</td><td class="pos">No demat</td><td class="left">Automated monthly SIP</td></tr>
-                <tr><td class="left"><b>SGB (Secondary)</b></td><td>Sovereign</td><td class="pos">No GST + 2.5%</td><td class="dim">Moderate</td><td class="pos">Demat</td><td class="left">Long hold (check premium)</td></tr>
-                <tr><td class="left"><b>Digital Gold</b></td><td>99.9%</td><td class="neg">3–6% spread</td><td class="pos">Instant</td><td class="warn">Unreg.</td><td class="left">Small amounts only</td></tr>
+                <tr><td class="left"><b>24K LBMA / PAMP Bars</b></td><td>99.99%</td><td class="pos">~1–2.5% · 0% VAT</td><td class="pos">Souq Waqif / Gold Souq</td><td class="warn">Safe / locker</td><td class="left">Lowest-premium physical bullion</td></tr>
+                <tr><td class="left"><b>US / UCITS ETF (GLDM/IGLN)</b></td><td>Backed</td><td class="pos">~0.10–0.12% ER</td><td class="pos">Int'l broker (USD)</td><td class="pos">Brokerage</td><td class="left">Core liquid hold, zero carry limits</td></tr>
+                <tr><td class="left"><b>Qatari Bank / Local Coins</b></td><td>999.9</td><td class="dim">~1.5–3% spread</td><td class="pos">Bank / Doha dealers</td><td class="dim">Acct / safe</td><td class="left">Small lots (8g Sov., 1 Tola)</td></tr>
+                <tr><td class="left"><b>22K / 21K Jewellery</b></td><td>91.6 / 87.5%</td><td class="warn">8–20% making · 0% VAT</td><td class="dim">Doha jewellers</td><td class="dim">Wearable</td><td class="left">Wear + CBIC 2026 India carry*</td></tr>
+                <tr><td class="left"><b>GOLDBEES.NS (NRI Demat)</b></td><td>99.5%</td><td class="dim">~0.8% ER</td><td class="pos">NSE (INR)</td><td class="pos">Demat</td><td class="left">INR exposure, no customs/travel</td></tr>
               </tbody>
             </table>
           </div>
+          <div class="muted" style="font-size:10px;margin-top:6px;">*India CBIC Baggage Rules 2026 (eff. 2 Feb 2026): Residents/NRIs returning after &gt;1 year abroad get 40 g (female) / 20 g (other) duty-free <b>gold jewellery</b> (₹75,000 general allowance). Gold bars, coins, and bullion have <b>0 g duty-free allowance</b> and must be declared at the Red Channel (Form CBD-I). Verify current dealer quotes and customs rules before buying/traveling.</div>
         </div>
       </details>`;
   }
 
   // ---------------- PAGE 7: UPDATES JOURNAL (HARDCODED TIMELINE ONLY) ----------------
   const REPO_CHANGELOG = [
+    { date: "2026-12-29", cat: "feat", title: "Qatar-Focused Gold Page (QAR, USD & INR)", body: "Added QAR=X (USD/QAR 3.64 peg) to scanner/metals.py and rebuilt the Gold terminal for buying gold in Qatar: 0% VAT basis, configurable Doha dealer spread, 24K/22K/21K/18K purity rates, QAR/USD/INR across KPIs, planner, snapshot, scenarios, and Gulf lot sizes (8g Sovereign, 1 Tola), live comparison vs India landed cost, and CBIC 2026 India baggage rules reference.", files: "scanner/metals.py, web/app.js, web/styles.css, tests/test_metals_and_render.py" },
     { date: "2026-12-29", cat: "feat", title: "Removed Silver Page & Minimalised Gold Page", body: "Removed the Silver tab, page section, styles, and SILVERBEES.NS/silver RSS fetches. Rebuilt the Gold page into a compact terminal layout (single-line header, collapsible basis/tax settings, tight KPIs & action snapshot, compact news list, collapsible vehicles table) while keeping every functional value, chart, factor score, scenario, and macro driver.", files: "web/index.template.html, web/styles.css, web/app.js, scanner/metals.py" },
     { date: "2026-12-27", cat: "feat", title: "Gold & Silver Macro Accumulation Pages + Timeline-Only Updates Journal", body: "Added dedicated Gold and Silver pages with live Yahoo Finance metals/macro fetcher (GC=F, SI=F, INR=X, DXY, US 10Y yield, Crude, S&P 500, VIX, NIFTY 50, Copper, GOLDBEES.NS, SILVERBEES.NS), Gold-to-Silver Ratio history chart, 7-factor accumulation verdict score, interactive target-goal planner (default 1,000 g target / 0 g held), scenario valuation & dip ladder, filterable macro news, and vehicle comparison guide. Converted Updates Journal into a read-only hardcoded timeline with zero manual inputs.", files: "main.py, index.html" },
     { date: "2026-12-24", cat: "perf", title: "Fast 30-Min Incremental Tail Fetch", body: "During intraday 30m scans (RUN_MODE=scan), 30m now fetches only period='1d' (today's closed bars) and merges into the parquet cache; 1h fetches '2d'; and 1d skips redundant Yahoo downloads mid-session until after 15:35 IST close.", files: "main.py, .github/workflows/scan_30min.yml" },

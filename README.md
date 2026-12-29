@@ -1,6 +1,6 @@
 # Signal — NSE Multi-Timeframe Screener, Backtester & Dashboard
 
-Automated NSE equity screener, 6-month backtester, Gold macro tracker, and zero-backend **7-page static dashboard** (`index.html`) powered by GitHub Actions.
+Automated NSE equity screener, 6-month backtester, Qatar-focused Gold tracker (QAR/USD/INR), and zero-backend **7-page static dashboard** (`index.html`) powered by GitHub Actions.
 
 **Pages:** Screener · Backtest · Universe · Gold · Trades · Guide · Changelog
 
@@ -12,17 +12,17 @@ build_universe.py       # Refreshes NIFTY 500 universe.csv & Tickers.txt
 nse_holidays.json       # NSE equity trading holidays (2026 & 2027)
 scanner/
   config.py             # Env configuration, timeframes, strategy knobs, health state
-  data.py               # Universe loading, yfinance batching, parquet cache, closed-bar resampling
+  data.py             # Universe loading, yfinance batching, parquet cache, closed-bar resampling
   indicators.py         # Pine-compatible indicators (RSI, DMI/ADX, Supertrend) & signal scoring
   backtest.py           # Compounded equity, M2M drawdown, numpy-accelerated backtest engine
-  metals.py             # Cached Gold macro drivers, GSR & sanitized RSS news fetcher
+  metals.py             # Cached Gold macro drivers, QAR=X/INR=X FX, GSR & sanitized RSS news fetcher
   notify.py             # De-duplicated Telegram alerts & structured run-health alerts
   render.py             # Bundles web/* assets + JSON payload into self-contained index.html
   cli.py                # RUN_MODE=scan | backtest | full orchestrator
 web/
   index.template.html   # Dashboard HTML shell
   styles.css            # Dark-mode styling
-  app.js                # Frontend state, filters, charts, trade journal, metals UI
+  app.js                # Frontend state, filters, charts, trade journal, Qatar gold planner (QAR/USD/INR)
 tests/                  # pytest unit tests
 ```
 
@@ -57,7 +57,7 @@ node --check web/app.js
 | `SL_USE_SUPERTREND` | `0` | `1` exits immediately when Supertrend turns bearish |
 | `SL_INTRABAR` | `0` | `1` evaluates stops on bar `Low`, tracks trailing peak with `High`, fills gap-downs at `Open` |
 | `MIN_HOLD_BARS` / `COOLDOWN_BARS` | `0` / `0` | Anti-whipsaw minimum hold & post-stop cooldown bars |
-| `METALS_CACHE_TTL_MIN` | `60` | Cache TTL (minutes) for Gold/Silver OHLCV & RSS headlines |
+| `METALS_CACHE_TTL_MIN` | `60` | Cache TTL (minutes) for Gold, FX (`QAR=X`/`INR=X`) OHLCV & RSS headlines |
 | `EMBED_BT_TRADES` | `0` | `1` embeds all trade logs inside `index.html` for local `file://` usage |
 | `ALERT_RULE` | `all` | `all` \| `confluence` \| `watchlist` \| `best_tf` |
 
