@@ -1,8 +1,8 @@
 # Signal — NSE Multi-Timeframe Screener, Backtester & Dashboard
 
-Automated NSE equity screener, 6-month backtester, Qatar-focused 22K Gold tracker (QAR/USD/INR), and zero-backend **7-page static dashboard** (`index.html`) powered by GitHub Actions.
+Automated NSE equity screener, 6-month backtester, Qatar-focused 22K Gold tracker (QAR/USD/INR), optional **INDstocks (INDmoney) live-data & trading bridge**, and **8-page dashboard** (`index.html`).
 
-**Pages:** Screener · Backtest · Universe · Gold · Trades · Guide · Changelog
+**Pages:** Screener · Backtest · Universe · Gold · Broker (INDstocks) · Trades · Guide · Changelog
 
 ## Project Structure
 
@@ -33,11 +33,25 @@ pip install -r requirements.txt
 RUN_MODE=full python main.py
 ```
 
+## INDstocks (INDmoney) Live Data & Trading Bridge
+
+All 7 existing analysis pages continue to work directly on static GitHub Pages. To connect to your INDstocks account for live quotes, 5-level depth, funds, Demat holdings, positions, margin, and orders:
+
+```bash
+cp .env.example .env
+python server.py
+# Open http://127.0.0.1:8787/#broker
+```
+
+- **Token security:** Tokens are held in **server RAM only** (never committed or stored in browser `localStorage`). Tokens expire daily at **07:00 IST**.
+- **Static IP rule:** Per INDstocks docs / `NSE/INVG/67858`, live order placement/modify/cancel requires a whitelisted static IPv4/IPv6. Read-only endpoints (quotes, historical, profile, funds, holdings, positions) work without it.
+- **Safety defaults:** `INDSTOCKS_LIVE_TRADING=0` (Dry-Run Preview only) and `INDSTOCKS_MAX_ORDER_VALUE=50000`. Set `INDSTOCKS_LIVE_TRADING=1` only on your whitelisted host when ready to submit real orders.
+
 Run tests and JS syntax checks:
 
 ```bash
 pip install pytest
-pytest -q
+python -m pytest -q
 node --check web/app.js
 ```
 

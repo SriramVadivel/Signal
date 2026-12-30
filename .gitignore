@@ -4,3 +4,7 @@ data_cache/
 backups/
 .pytest_cache/
 *.egg-info/
+.env
+.env.*
+!.env.example
+

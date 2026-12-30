@@ -658,6 +658,83 @@
     background: #fff; box-shadow: 0 0 6px #fff;
   }
 
+  /* INDstocks Broker Terminal */
+  .broker-dot {
+    width: 7px; height: 7px; border-radius: 50%; display: inline-block;
+    background: #64748b; margin-right: 1px;
+  }
+  .broker-dot.connected { background: var(--buy); box-shadow: 0 0 6px rgba(16,185,129,.7); }
+  .broker-dot.live { background: #f43f5e; box-shadow: 0 0 7px rgba(244,63,94,.8); }
+  nav.tabs button[data-page="broker"].active {
+    background: rgba(56,189,248,.14); color: #7dd3fc; border-color: rgba(56,189,248,.45);
+  }
+  .broker-hero {
+    background: var(--surface); border: 1px solid rgba(56,189,248,.38); border-radius: 10px;
+    padding: 9px 13px; margin-bottom: 8px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  }
+  .broker-hero h2 { margin: 0; font-size: 16px; display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .broker-mode-pill {
+    font-size: 9.5px; font-weight: 800; padding: 2px 7px; border-radius: 99px; letter-spacing: .3px; text-transform: uppercase;
+  }
+  .broker-mode-pill.dry { background: rgba(56,189,248,.15); color: #7dd3fc; border: 1px solid rgba(56,189,248,.4); }
+  .broker-mode-pill.live { background: var(--sell-bg); color: #fda4af; border: 1px solid var(--sell-bd); }
+  .broker-mode-pill.off { background: rgba(100,116,139,.18); color: #94a3b8; border: 1px solid rgba(100,116,139,.35); }
+  .broker-split {
+    display: grid; grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.35fr); gap: 8px; align-items: start;
+  }
+  .broker-split > .panel, .broker-split > div { min-width: 0; }
+  .broker-side-toggle { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 8px; }
+  .broker-side-btn {
+    border: 1px solid var(--border); background: var(--bg); color: var(--text-dim);
+    border-radius: 7px; padding: 7px 10px; font-weight: 800; font-size: 12px; cursor: pointer;
+  }
+  .broker-side-btn.active-buy { background: var(--buy-bg); color: var(--buy); border-color: var(--buy-bd); }
+  .broker-side-btn.active-sell { background: var(--sell-bg); color: #fda4af; border-color: var(--sell-bd); }
+  .broker-subtabs { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; }
+  .broker-msg {
+    margin-top: 7px; padding: 7px 9px; border-radius: 7px; font-size: 11.2px;
+    border: 1px solid var(--border); background: var(--bg); word-break: break-word;
+  }
+  .broker-msg.ok { border-color: var(--buy-bd); color: #6ee7b7; background: rgba(16,185,129,.08); }
+  .broker-msg.err { border-color: var(--sell-bd); color: #fda4af; background: rgba(244,63,94,.08); }
+  .broker-msg.info { border-color: rgba(56,189,248,.35); color: #bae6fd; background: rgba(56,189,248,.07); }
+  .broker-search-list {
+    margin-top: 4px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg);
+    max-height: 170px; overflow-y: auto;
+  }
+  .broker-search-item {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    padding: 5px 8px; font-size: 11.2px; cursor: pointer; border-bottom: 1px solid rgba(34,48,75,.4);
+  }
+  .broker-search-item:last-child { border-bottom: none; }
+  .broker-search-item:hover { background: var(--surface-2); }
+  .depth-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 6px; }
+  .depth-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+  .depth-table th, .depth-table td { padding: 3px 6px; border-bottom: 1px solid rgba(34,48,75,.4); }
+  .depth-bar { height: 6px; border-radius: 99px; overflow: hidden; display: flex; background: var(--bg); margin-top: 6px; }
+  .depth-bar .b { background: rgba(16,185,129,.75); }
+  .depth-bar .s { background: rgba(244,63,94,.75); }
+  .broker-offline-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+    padding: 16px 18px; max-width: 900px;
+  }
+  .broker-code {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 7px;
+    padding: 9px 11px; font-family: var(--font-mono); font-size: 11.5px; overflow-x: auto; margin: 8px 0;
+  }
+  .order-confirm-pre {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 7px;
+    padding: 9px 11px; font-family: var(--font-mono); font-size: 11px; max-height: 220px; overflow: auto;
+    margin: 8px 0; white-space: pre-wrap;
+  }
+  .live-ltp-tag {
+    font-size: 8.8px; font-weight: 800; color: #7dd3fc; margin-left: 3px;
+  }
+  @media (max-width: 980px) {
+    .broker-split { grid-template-columns: 1fr; }
+  }
+
   /* Pager & Modals */
   .pager {
     display: flex; align-items: center; justify-content: space-between;
@@ -738,6 +815,7 @@
       <button data-page="backtest">Backtest (6M)</button>
       <button data-page="universe">Universe <span class="tab-count" id="tab-uni-cnt">0</span></button>
       <button data-page="gold"><span class="metal-dot gold"></span>Gold</button>
+      <button data-page="broker"><span class="broker-dot" id="tab-broker-dot"></span>Broker</button>
       <button data-page="trades">Trade Journal <span class="tab-count" id="tab-open-cnt">0</span></button>
       <button data-page="guide">How It Works</button>
       <button data-page="changelog">Updates Journal</button>
@@ -767,6 +845,7 @@
           <span class="custom-tag" id="sc-score-tag" style="display:none;">CUSTOM</span>
         </div>
         <div class="spacer"></div>
+        <button type="button" class="btn btn-sm" id="sc-ind-refresh" style="display:none;" title="Overlay live LTP &amp; day change from INDstocks API via local server.py">⚡ Live LTP</button>
         <button type="button" class="btn btn-sm" id="sc-wl-export" title="Download starred tickers as watchlist.txt for Telegram ALERT_RULE=watchlist">⬇ Watchlist</button>
         <div class="tile-group" id="sc-view-tiles"></div>
         <div class="tile-group" id="sc-size-tiles"></div>
@@ -1133,7 +1212,12 @@
     <div id="metal-root-gold"></div>
   </section>
 
-  <!-- ======================= PAGE 7: UPDATES JOURNAL (HARDCODED TIMELINE) ======================= -->
+  <!-- ======================= PAGE 7: INDSTOCKS BROKER INTERFACE ======================= -->
+  <section id="page-broker" class="page">
+    <div id="broker-root"></div>
+  </section>
+
+  <!-- ======================= PAGE 8: UPDATES JOURNAL (HARDCODED TIMELINE) ======================= -->
   <section id="page-changelog" class="page">
     <div class="guide-hero">
       <h2>Repository Updates Timeline</h2>
@@ -1208,6 +1292,18 @@
     <div class="modal-wide-body" id="health-modal-body"></div>
   </div>
 </div>
+
+<!-- INDstocks Order Confirmation Modal -->
+<div class="modal-backdrop" id="broker-confirm-modal">
+  <div class="modal" style="max-width:560px;">
+    <h3 id="br-conf-title" style="margin:0 0 6px;">Confirm Order</h3>
+    <div id="br-conf-body"></div>
+    <div class="modal-actions">
+      <button type="button" class="btn" id="br-conf-cancel">Cancel</button>
+      <button type="button" class="btn btn-primary" id="br-conf-submit">Confirm</button>
+    </div>
+  </div>
+</div>
 <datalist id="ticker-datalist"></datalist>
 
 <footer>
@@ -1275,6 +1371,45 @@ window.__SIGNAL_DATA__ = {"meta":{"updated_utc":"2026-12-30 17:41 UTC","updated_
     uni: { page: 1, sort: "sc", dir: "d", sector: "", cap: "", gate: "", size: 50 },
     tr: { status: "", tf: "" },
     guideSim: { inds: ["B","B","B","N","N","B","N","B"], mb: 3, ms: 2 },
+    broker: {
+      mode: "checking", // checking | static | offline | connected
+      tokenConfigured: false,
+      tokenMask: "",
+      liveEnabled: false,
+      maxOrderValue: 50000,
+      bindHost: "",
+      profile: null,
+      funds: null,
+      holdings: [],
+      positions: [],
+      orders: [],
+      trades: [],
+      tradeSegment: "EQUITY",
+      subtab: "holdings", // holdings | positions | orders | trades
+      authTab: "token", // token | totp
+      msg: null, // { kind: "ok"|"err"|"info", text: "" }
+      searchHits: [],
+      quote: null,
+      quoteMeta: null,
+      margin: null,
+      pendingAction: null,
+      liveQuotesUpdated: "",
+      liveQuotesCount: 0,
+      order: {
+        symbol: "RELIANCE.NS",
+        securityId: "",
+        exchange: "NSE",
+        segment: "EQUITY",
+        product: "CNC",
+        txnType: "BUY",
+        orderType: "LIMIT",
+        qty: 1,
+        limitPrice: "",
+        remarks: "",
+        dryRun: true,
+        isAmo: false,
+      },
+    },
   };
 
   // ---------------- Storage Helpers ----------------
@@ -1535,7 +1670,7 @@ window.__SIGNAL_DATA__ = {"meta":{"updated_utc":"2026-12-30 17:41 UTC","updated_
 
   // ---------------- Routing ----------------
   function switchPage(page) {
-    if (!["screener","backtest","universe","gold","trades","guide","changelog"].includes(page)) page = "screener";
+    if (!["screener","backtest","universe","gold","broker","trades","guide","changelog"].includes(page)) page = "screener";
     state.page = page;
     document.querySelectorAll("nav.tabs button").forEach(b => b.classList.toggle("active", b.dataset.page === page));
     document.querySelectorAll("section.page").forEach(s => s.classList.toggle("active", s.id === "page-" + page));
@@ -1547,6 +1682,7 @@ window.__SIGNAL_DATA__ = {"meta":{"updated_utc":"2026-12-30 17:41 UTC","updated_
     else if (state.page === "backtest") renderBacktest();
     else if (state.page === "universe") renderUniverse();
     else if (state.page === "gold") renderMetalPage("gold");
+    else if (state.page === "broker") renderBrokerPage();
     else if (state.page === "trades") renderTrades();
     else if (state.page === "guide") renderGuideSim();
     else if (state.page === "changelog") renderChangelog();
@@ -2045,6 +2181,7 @@ window.__SIGNAL_DATA__ = {"meta":{"updated_utc":"2026-12-30 17:41 UTC","updated_
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
             <span class="mono ${clsPnL(c.net)}" style="font-size:12.5px;">${c.riskInr != null ? `Risk: <b class="warn">${inr(c.riskInr)}</b> · ` : ""}Gross: ${inr(c.gross, true)} · Charges: ${inr(c.charges)} · <b>Net: ${inr(c.net, true)} (${pct(c.netPct)})</b></span>
             <button class="btn btn-sm btn-primary" data-new-trade="${esc(r.t)}">+ Another</button>
+            <button class="btn btn-sm" data-jump-broker="${esc(r.t)}|BUY|${esc(active.tf || state.prefs.focusTf)}">Broker ↗</button>
             <button class="btn btn-sm btn-sell" data-del-trade="${esc(active.id)}">Delete</button>
           </div>
         </div>
@@ -2068,7 +2205,7 @@ window.__SIGNAL_DATA__ = {"meta":{"updated_utc":"2026-12-30 17:41 UTC","updated_
         ${trList.length > 1 ? `<div class="muted" style="margin-top:6px;font-size:11px;">${trList.length} total trades logged for ${esc(r.t)}.</div>` : ""}
       </div>`;
     } else {
-      tradeHtml = `<div style="margin-bottom:10px;display:flex;align-items:center;gap:10px;"><span class="dim">No active trade logged for <b>${esc(r.t)}</b>.</span><button class="btn btn-sm btn-buy" data-new-trade="${esc(r.t)}">+ Take Trade @ ₹${num(r.c)}</button></div>`;
+      tradeHtml = `<div style="margin-bottom:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><span class="dim">No active trade logged for <b>${esc(r.t)}</b>.</span><button class="btn btn-sm btn-buy" data-new-trade="${esc(r.t)}">+ Take Trade @ ₹${num(r.c)}</button><button class="btn btn-sm" data-jump-broker="${esc(r.t)}|BUY|${esc(focusTfForRow(r, state.prefs.focusTf))}">Trade on INDstocks ↗</button></div>`;
     }
     const indHead = `<tr><th class="left">TF</th><th>Signal</th><th>B/S</th><th>Age</th>${IND_NAMES.map(n => `<th>${esc(n)}</th>`).join("")}<th>RSI</th><th class="left">Bar</th></tr>`;
     const indRows = TFS.map(tdef => {
@@ -3214,8 +3351,500 @@ window.__SIGNAL_DATA__ = {"meta":{"updated_utc":"2026-12-30 17:41 UTC","updated_
       </details>`;
   }
 
-  // ---------------- PAGE 7: UPDATES JOURNAL (HARDCODED TIMELINE ONLY) ----------------
+  // ---------------- PAGE 7: INDSTOCKS (INDMONEY) BROKER TERMINAL ----------------
+  async function brokerFetch(path, opts = {}) {
+    const res = await fetch(path, {
+      ...opts,
+      headers: {
+        ...(opts.body ? { "Content-Type": "application/json" } : {}),
+        ...(opts.headers || {}),
+      },
+    });
+    let data = {};
+    try { data = await res.json(); } catch {}
+    if (!res.ok) {
+      const msg = data.error || data.message || `HTTP ${res.status}`;
+      const err = new Error(msg);
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  function syncBrokerChrome() {
+    const b = state.broker;
+    const dot = document.getElementById("tab-broker-dot");
+    if (dot) {
+      dot.className = "broker-dot" + (b.mode === "connected" ? (b.liveEnabled ? " live" : " connected") : "");
+    }
+    const ltBtn = document.getElementById("sc-ind-refresh");
+    if (ltBtn) {
+      ltBtn.style.display = (b.mode === "connected" && b.tokenConfigured) ? "" : "none";
+      if (b.liveQuotesUpdated) {
+        ltBtn.textContent = `⚡ Live LTP (${b.liveQuotesCount})`;
+        ltBtn.title = `Last INDstocks quote overlay: ${b.liveQuotesUpdated}`;
+      } else {
+        ltBtn.textContent = "⚡ Live LTP";
+      }
+    }
+  }
+
+  async function probeBrokerServer() {
+    const b = state.broker;
+    if (!/^https?:$/i.test(location.protocol)) {
+      b.mode = "static";
+      syncBrokerChrome();
+      if (state.page === "broker") renderBrokerPage();
+      return;
+    }
+    try {
+      const h = await brokerFetch("/api/health");
+      if (h && h.server === "signal-indstocks") {
+        b.tokenConfigured = Boolean(h.token_configured);
+        b.tokenMask = h.token_mask || "";
+        b.liveEnabled = Boolean(h.live_trading_enabled);
+        b.maxOrderValue = Number(h.max_order_value) || 50000;
+        b.bindHost = h.bind_host || "";
+        b.order.dryRun = b.liveEnabled ? b.order.dryRun : true;
+        b.mode = b.tokenConfigured ? "connected" : "offline";
+        if (b.mode === "connected") {
+          await refreshBrokerAll({ quiet: true });
+        }
+      } else {
+        b.mode = "static";
+      }
+    } catch {
+      b.mode = "static";
+    }
+    syncBrokerChrome();
+    if (state.page === "broker") renderBrokerPage();
+  }
+
+  async function refreshBrokerAll(opts = {}) {
+    const b = state.broker;
+    try {
+      const [prof, funds, hold, pos, ords, trds] = await Promise.allSettled([
+        brokerFetch("/api/indstocks/profile"),
+        brokerFetch("/api/indstocks/funds"),
+        brokerFetch("/api/indstocks/holdings"),
+        brokerFetch("/api/indstocks/positions"),
+        brokerFetch("/api/indstocks/orders"),
+        brokerFetch(`/api/indstocks/trades?segment=${encodeURIComponent(b.tradeSegment)}`),
+      ]);
+      if (prof.status === "fulfilled") b.profile = prof.value.data || null;
+      else if (prof.reason && prof.reason.status === 403) {
+        b.tokenConfigured = false;
+        b.mode = "offline";
+        b.msg = { kind: "err", text: "Access token expired or invalid (tokens reset daily at 07:00 IST). Please reconnect." };
+      }
+      if (funds.status === "fulfilled") b.funds = funds.value.data || null;
+      if (hold.status === "fulfilled") b.holdings = Array.isArray(hold.value.data) ? hold.value.data : [];
+      if (pos.status === "fulfilled") b.positions = Array.isArray(pos.value.data) ? pos.value.data : [];
+      if (ords.status === "fulfilled") b.orders = Array.isArray(ords.value.data) ? ords.value.data : [];
+      if (trds.status === "fulfilled") b.trades = Array.isArray(trds.value.data) ? trds.value.data : [];
+      if (!opts.quiet && b.mode === "connected") {
+        b.msg = { kind: "ok", text: `Account data synced at ${new Date().toLocaleTimeString("en-IN")}` };
+      }
+    } catch (err) {
+      if (!opts.quiet) b.msg = { kind: "err", text: err.message };
+    }
+    syncBrokerChrome();
+    if (state.page === "broker") renderBrokerPage();
+  }
+
+  async function refreshScreenerLiveQuotes() {
+    const btn = document.getElementById("sc-ind-refresh");
+    if (btn) { btn.disabled = true; btn.textContent = "⏳ Fetching…"; }
+    try {
+      const syms = (D.screener || []).map(r => r.t);
+      const res = await brokerFetch("/api/indstocks/screener/refresh", {
+        method: "POST",
+        body: JSON.stringify({ symbols: syms }),
+      });
+      const qMap = res.quotes || {};
+      let updated = 0;
+      for (const r of (D.screener || [])) {
+        const q = qMap[r.t];
+        if (q && q.ltp != null) {
+          r.c = Number(q.ltp);
+          if (q.chg_pct != null) r.p = Number(q.chg_pct);
+          r._liveInd = true;
+          updated++;
+        }
+      }
+      state.broker.liveQuotesCount = updated;
+      state.broker.liveQuotesUpdated = res.updated_at || new Date().toLocaleTimeString("en-IN");
+      renderScreener();
+    } catch (err) {
+      alert("INDstocks live quote refresh failed: " + err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+      syncBrokerChrome();
+    }
+  }
+
+  function jumpToBroker(ticker, side = "BUY", tf = "1D") {
+    const o = state.broker.order;
+    const clean = String(ticker || "").trim().toUpperCase();
+    o.symbol = clean;
+    o.securityId = "";
+    o.exchange = clean.endsWith(".BO") ? "BSE" : "NSE";
+    o.segment = "EQUITY";
+    o.txnType = side === "SELL" ? "SELL" : "BUY";
+    const px = liveClose(clean);
+    o.limitPrice = px != null ? String(Number(px.toFixed(2))) : "";
+    const shortSym = clean.replace(/\.(NS|BO)$/i, "");
+    o.remarks = `signal/${shortSym}/${tf}`.slice(0, 100);
+    state.broker.quote = null;
+    state.broker.quoteMeta = null;
+    state.broker.margin = null;
+    state.broker.searchHits = [];
+    switchPage("broker");
+    if (state.broker.mode === "connected" && clean) {
+      fetchBrokerQuote(clean);
+    }
+  }
+
+  async function fetchBrokerQuote(symbol) {
+    const b = state.broker;
+    const sym = String(symbol || b.order.symbol || "").trim();
+    if (!sym) return;
+    try {
+      const res = await brokerFetch(`/api/indstocks/quotes?symbols=${encodeURIComponent(sym)}&mode=full`);
+      const dataObj = res.data || {};
+      const keys = Object.keys(dataObj);
+      if (!keys.length) {
+        const miss = (res.missing || []).join(", ") || sym;
+        b.msg = { kind: "err", text: `No quote returned for ${miss}` };
+      } else {
+        const sc = keys[0];
+        b.quote = { scrip_code: sc, ...dataObj[sc] };
+        b.quoteMeta = (res.resolved && res.resolved[sc]) || null;
+        if (b.quoteMeta) {
+          b.order.securityId = String(b.quoteMeta.security_id || "");
+          b.order.exchange = b.quoteMeta.exchange || b.order.exchange;
+        }
+        if ((!b.order.limitPrice || Number(b.order.limitPrice) <= 0) && b.quote.live_price != null) {
+          b.order.limitPrice = String(Number(b.quote.live_price));
+        }
+        b.msg = { kind: "ok", text: `Live quote loaded: ${sc} @ ₹${num(b.quote.live_price, 2)}` };
+      }
+    } catch (err) {
+      b.msg = { kind: "err", text: err.message };
+    }
+    if (state.page === "broker") renderBrokerPage();
+  }
+
+  async function checkBrokerMargin() {
+    const b = state.broker;
+    const o = b.order;
+    if (!o.securityId && b.mode === "connected") {
+      await fetchBrokerQuote(o.symbol);
+    }
+    if (!o.securityId) {
+      b.msg = { kind: "err", text: "Resolve symbol first (click Quote / pick from search) to get numeric security_id." };
+      renderBrokerPage();
+      return;
+    }
+    try {
+      const res = await brokerFetch("/api/indstocks/margin", {
+        method: "POST",
+        body: JSON.stringify({
+          segment: o.segment,
+          exchange: o.exchange,
+          security_id: o.securityId,
+          txn_type: o.txnType,
+          qty: Number(o.qty) || 1,
+          limit_price: o.orderType === "LIMIT" ? Number(o.limitPrice) || "" : "",
+          product: o.product,
+        }),
+      });
+      b.margin = res.data || null;
+      b.msg = { kind: "info", text: `Margin calculated: required ${inr(b.margin && b.margin.total_margin)}` };
+    } catch (err) {
+      b.msg = { kind: "err", text: err.message };
+    }
+    renderBrokerPage();
+  }
+
+  function openBrokerConfirm(action) {
+    const b = state.broker;
+    b.pendingAction = action;
+    const titleEl = document.getElementById("br-conf-title");
+    const bodyEl = document.getElementById("br-conf-body");
+    const submitEl = document.getElementById("br-conf-submit");
+    const isDry = Boolean(action.payload.dry_run);
+    titleEl.textContent = isDry ? `Preview (Dry-Run) — ${action.label}` : `REAL MONEY ORDER — ${action.label}`;
+    const bannerCls = isDry ? "broker-msg info" : "broker-msg err";
+    const bannerTxt = isDry
+      ? "Dry-Run mode: server validates parameters and returns the exact payload without placing an exchange order."
+      : "WARNING: This submits a real order to INDstocks / NSE-BSE using real funds (requires a whitelisted static IP).";
+    bodyEl.innerHTML = `
+      <div class="${bannerCls}">${esc(bannerTxt)}</div>
+      ${action.summary ? `<div class="mono" style="margin-top:8px;font-size:12px;">${esc(action.summary)}</div>` : ""}
+      <pre class="order-confirm-pre">${esc(JSON.stringify(action.payload, null, 2))}</pre>`;
+    submitEl.textContent = isDry ? "Run Dry-Run Preview" : "Submit LIVE Order";
+    submitEl.className = isDry ? "btn btn-primary" : "btn btn-sell";
+    document.getElementById("broker-confirm-modal").classList.add("open");
+  }
+
+  function closeBrokerConfirm() {
+    state.broker.pendingAction = null;
+    document.getElementById("broker-confirm-modal").classList.remove("open");
+  }
+
+  async function executePendingBrokerAction() {
+    const b = state.broker;
+    const act = b.pendingAction;
+    if (!act) return;
+    const btn = document.getElementById("br-conf-submit");
+    if (btn) btn.disabled = true;
+    try {
+      const payload = { ...act.payload, confirm: !act.payload.dry_run };
+      const res = await brokerFetch(act.endpoint, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      closeBrokerConfirm();
+      if (res.dry_run) {
+        b.msg = { kind: "info", text: `Dry-run validated OK: ${JSON.stringify(res.request_payload)}` };
+      } else {
+        const oid = res.data && res.data.order_id;
+        const st = res.data && res.data.order_status;
+        b.msg = { kind: "ok", text: `Order submitted: ${oid || "OK"} (${st || "INITIATED"})` };
+        await refreshBrokerAll({ quiet: true });
+      }
+    } catch (err) {
+      closeBrokerConfirm();
+      b.msg = { kind: "err", text: err.message };
+    } finally {
+      if (btn) btn.disabled = false;
+      renderBrokerPage();
+    }
+  }
+
+  function renderBrokerDepthHtml() {
+    const b = state.broker;
+    if (!b.quote) {
+      return `<div class="muted" style="font-size:11.5px;padding:10px 0;">Enter a symbol and click <b>Live Quote</b> to view LTP, day OHLC, circuits &amp; 5-level depth.</div>`;
+    }
+    const q = b.quote;
+    const mdRoot = q.market_depth && q.market_depth[q.scrip_code];
+    const agg = (mdRoot && mdRoot.aggregate) || {};
+    const rows = (mdRoot && Array.isArray(mdRoot.depth)) ? mdRoot.depth : [];
+    const buyPct = Number(agg.buy_percentage) || 50;
+    const sellPct = Number(agg.sell_percentage) || (100 - buyPct);
+    const meta = b.quoteMeta || {};
+    return `
+      <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap;">
+        <div>
+          <b class="mono" style="font-size:13px;">${esc(meta.trading_symbol || q.scrip_code)}</b>
+          <span class="muted mono" style="font-size:10.5px;">${esc(q.scrip_code)} · sec ${esc(meta.security_id || "")}</span>
+        </div>
+        <div class="mono" style="font-size:15px;font-weight:800;">${inr(q.live_price)} <span class="${clsPnL(q.day_change_percentage)}" style="font-size:11.5px;">${pct(q.day_change_percentage)}</span></div>
+      </div>
+      <div class="mono dim" style="font-size:10.5px;margin-top:4px;display:flex;gap:10px;flex-wrap:wrap;">
+        <span>O ${num(q.day_open)}</span><span>H ${num(q.day_high)}</span><span>L ${num(q.day_low)}</span><span>PC ${num(q.prev_close)}</span>
+        <span>Vol ${q.volume != null ? Number(q.volume).toLocaleString("en-IN") : "—"}</span>
+        ${q.upper_circuit ? `<span>UC/LC ${num(q.upper_circuit)}/${num(q.lower_circuit)}</span>` : ""}
+      </div>
+      ${rows.length ? `
+        <div class="depth-bar"><div class="b" style="width:${buyPct.toFixed(1)}%;"></div><div class="s" style="width:${sellPct.toFixed(1)}%;"></div></div>
+        <div style="display:flex;justify-content:space-between;font-size:9.8px;margin-top:2px;" class="muted mono">
+          <span class="pos">Bid ${esc(agg.total_buy || "")} (${buyPct.toFixed(1)}%)</span>
+          <span class="neg">Ask ${esc(agg.total_sell || "")} (${sellPct.toFixed(1)}%)</span>
+        </div>
+        <table class="depth-table mono" style="margin-top:4px;">
+          <thead><tr><th class="right pos">Bid Qty</th><th class="right pos">Bid ₹</th><th class="right neg">Ask ₹</th><th class="right neg">Ask Qty</th></tr></thead>
+          <tbody>
+            ${rows.map(d => `<tr><td class="right dim">${esc((d.buy && d.buy.quantity) || "—")}</td><td class="right pos">${esc((d.buy && d.buy.price) || "—")}</td><td class="right neg">${esc((d.sell && d.sell.price) || "—")}</td><td class="right dim">${esc((d.sell && d.sell.quantity) || "—")}</td></tr>`).join("")}
+          </tbody>
+        </table>` : `<div class="muted" style="font-size:10.5px;margin-top:5px;">No market depth returned.</div>`}`;
+  }
+
+  function renderBrokerAccountTableHtml() {
+    const b = state.broker;
+    if (b.subtab === "holdings") {
+      if (!b.holdings.length) return `<div class="muted" style="padding:14px;">No Demat holdings returned (or account empty).</div>`;
+      return `<div class="table-wrap" style="border:none;"><table class="ind-grid-table">
+        <thead><tr><th class="left">Symbol</th><th>Sec ID</th><th class="right">Qty</th><th class="right">T1 / DP</th><th class="right">Avg Price</th><th class="right">Invested</th><th>Action</th></tr></thead>
+        <tbody>${b.holdings.map(h => {
+          const qty = Number(h.total_qty) || 0, avg = Number(h.avg_price) || 0;
+          return `<tr><td class="left"><b>${esc(h.symbol || "")}</b></td><td class="mono dim">${esc(h.security_id || "")}</td><td class="right mono">${qty}</td><td class="right mono dim">${h.t1_qty ?? 0} / ${h.dp_qty ?? 0}</td><td class="right mono">${num(avg)}</td><td class="right mono">${inr(qty * avg, false, 0)}</td><td><button type="button" class="btn btn-sm btn-sell" data-br-prefill="${esc(h.symbol || "")}|${esc(h.security_id || "")}|SELL|NSE|${avg}">Sell</button></td></tr>`;
+        }).join("")}</tbody></table></div>`;
+    }
+    if (b.subtab === "positions") {
+      if (!b.positions.length) return `<div class="muted" style="padding:14px;">No open positions.</div>`;
+      return `<div class="table-wrap" style="border:none;"><table class="ind-grid-table">
+        <thead><tr><th class="left">Symbol</th><th>Seg / Prod</th><th class="right">Net Qty</th><th class="right">Avg</th><th class="right">Buy / Sell</th><th class="right">Realized P&amp;L</th></tr></thead>
+        <tbody>${b.positions.map(p => `<tr><td class="left"><b>${esc(p.symbol || "")}</b></td><td class="mono dim">${esc(p.segment || "")} / ${esc(p.product || "")}</td><td class="right mono">${p.net_qty ?? 0}</td><td class="right mono">${num(p.avg_price)}</td><td class="right mono dim">${p.buy_qty ?? 0} / ${p.sell_qty ?? 0}</td><td class="right mono ${clsPnL(p.realized_profit)}">${inr(p.realized_profit, true)}</td></tr>`).join("")}</tbody></table></div>`;
+    }
+    if (b.subtab === "orders") {
+      if (!b.orders.length) return `<div class="muted" style="padding:14px;">No orders today.</div>`;
+      return `<div class="table-wrap" style="border:none;"><table class="ind-grid-table">
+        <thead><tr><th class="left">Order ID</th><th class="left">Symbol</th><th>Side</th><th>Type / Prod</th><th class="right">Qty (Trd/Req)</th><th class="right">Price</th><th>Status</th><th>Action</th></tr></thead>
+        <tbody>${b.orders.map(o => {
+          const st = String(o.status || "").toUpperCase();
+          const canAct = ["PENDING", "QUEUED", "O-PENDING", "PARTIALLY FILLED"].includes(st);
+          const seg = o.segment || "EQUITY";
+          return `<tr><td class="left mono" style="font-size:10.5px;">${esc(o.id || "")}${o.remarks ? `<div class="tk-sub">${esc(o.remarks)}</div>` : ""}</td><td class="left"><b>${esc(o.name || o.security_id || "")}</b></td><td><span class="sig-pill ${o.txn_type === "SELL" ? "sig-S" : "sig-B"}">${esc(o.txn_type || "")}</span></td><td class="mono dim" style="font-size:10.5px;">${esc(o.order_type || "")} / ${esc(o.product || "")}</td><td class="right mono">${o.traded_qty ?? 0} / ${o.requested_qty ?? 0}</td><td class="right mono">${esc(o.traded_price || o.requested_price || "—")}</td><td class="mono" style="font-size:10.5px;" title="${esc(o.extra_info || "")}">${esc(st)}</td><td>${canAct ? `<button type="button" class="btn btn-sm btn-sell" data-br-cancel="${esc(o.id || "")}|${esc(seg)}">Cancel</button>` : `<span class="muted">—</span>`}</td></tr>`;
+        }).join("")}</tbody></table></div>`;
+    }
+    return `
+      <div style="display:flex;gap:6px;align-items:center;margin-bottom:6px;">
+        <span class="tile-lbl">Segment</span>
+        ${["EQUITY", "DERIVATIVE", "COMMODITY"].map(seg => `<button type="button" class="tile ${b.tradeSegment === seg ? "active" : ""}" data-br-tradeseg="${seg}">${seg}</button>`).join("")}
+      </div>
+      ${b.trades.length ? `<div class="table-wrap" style="border:none;"><table class="ind-grid-table">
+        <thead><tr><th class="left">Fill ID</th><th>Scrip</th><th class="right">Qty</th><th class="right">Price</th><th class="left">Time</th><th class="left">Remarks</th></tr></thead>
+        <tbody>${b.trades.map(t => `<tr><td class="left mono">${esc(t.fill_id || "")}</td><td class="mono">${esc(t.scrip_code || "")}</td><td class="right mono">${t.quantity ?? 0}</td><td class="right mono">${num(t.price)}</td><td class="left mono dim" style="font-size:10.5px;">${esc(t.trade_date || "")}</td><td class="left dim" style="font-size:10.5px;">${esc(t.remarks || "")}</td></tr>`).join("")}</tbody></table></div>` : `<div class="muted" style="padding:14px;">No executed ${esc(b.tradeSegment)} trades today.</div>`}`;
+  }
+
+  function renderBrokerPage() {
+    renderHealthHeader();
+    syncBrokerChrome();
+    const root = document.getElementById("broker-root");
+    if (!root) return;
+    const b = state.broker;
+
+    if (b.mode === "static") {
+      root.innerHTML = `
+        <div class="broker-offline-card">
+          <h2 style="margin:0 0 6px;display:flex;align-items:center;gap:8px;">INDstocks (INDmoney) Broker Bridge <span class="broker-mode-pill off">STATIC / GITHUB PAGES</span></h2>
+          <p class="dim" style="font-size:12.5px;margin:0 0 10px;">
+            All 7 analysis pages work directly on GitHub Pages. To fetch live INDstocks quotes/portfolio or place trades safely, run the included local bridge server — access tokens stay in server RAM and never enter static HTML or browser <code>localStorage</code>.
+          </p>
+          <div class="broker-code">cp .env.example .env<br>pip install -r requirements.txt<br>python server.py<br># Open http://127.0.0.1:8787/#broker</div>
+          <div class="gold-tips" style="margin-top:8px;">
+            <span class="gold-tip"><b>Static IP:</b> Required by INDstocks for live orders (NSE/INVG/67858); read-only quotes/portfolio work without it</span>
+            <span class="gold-tip"><b>Token Expiry:</b> Daily at 07:00 IST (manual or TOTP)</span>
+            <span class="gold-tip"><b>Safety Default:</b> <code>INDSTOCKS_LIVE_TRADING=0</code> (Dry-Run Preview only)</span>
+          </div>
+          <div style="margin-top:10px;"><a class="btn btn-sm" href="https://api-docs.indstocks.com/getting-started/" target="_blank" rel="noopener noreferrer">Official INDstocks API Docs ↗</a></div>
+        </div>`;
+      return;
+    }
+
+    const f = b.funds || {};
+    const avl = f.detailed_avl_balance || {};
+    const p = b.profile || {};
+    const modePill = b.mode === "connected"
+      ? (b.liveEnabled ? `<span class="broker-mode-pill live">● LIVE ENABLED</span>` : `<span class="broker-mode-pill dry">● CONNECTED · DRY-RUN</span>`)
+      : `<span class="broker-mode-pill off">NOT CONNECTED</span>`;
+    const o = b.order;
+    const estVal = (Number(o.qty) || 0) * (Number(o.limitPrice) || (b.quote && Number(b.quote.live_price)) || 0);
+    const liveSwitchDisabled = !b.liveEnabled ? "disabled" : "";
+    const effectiveDry = !b.liveEnabled || o.dryRun;
+
+    root.innerHTML = `
+      <div class="broker-hero">
+        <h2><span class="broker-dot ${b.mode === "connected" ? (b.liveEnabled ? "live" : "connected") : ""}"></span>INDstocks Broker ${modePill} <span class="mono dim" style="font-size:11.5px;font-weight:500;">${p.first_name ? `${esc(p.first_name)} ${esc(p.last_name || "")} (${esc(p.ucc || p.user_id || "")}) · ` : ""}Cap ₹${Math.round(b.maxOrderValue).toLocaleString("en-IN")} · ${b.tokenConfigured ? `Token ${esc(b.tokenMask)}` : "No active token"}</span></h2>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          ${b.mode === "connected" ? `<button type="button" class="btn btn-sm" id="br-refresh-all">↻ Refresh Account</button><button type="button" class="btn btn-sm" id="br-refresh-inst">↻ Instruments</button><button type="button" class="btn btn-sm btn-sell" id="br-disconnect">Disconnect</button>` : ""}
+        </div>
+      </div>
+
+      ${b.msg ? `<div class="broker-msg ${esc(b.msg.kind)}" style="margin:0 0 8px;">${esc(b.msg.text)}</div>` : ""}
+
+      <details class="gold-fold" style="margin:0 0 8px;" ${b.mode !== "connected" ? "open" : ""}>
+        <summary><span><b>Session &amp; Auth</b> · Daily token expires 07:00 IST (held in server RAM only)</span><span class="mono">${b.tokenConfigured ? "CONNECTED" : "DISCONNECTED"}</span></summary>
+        <div class="gold-fold-body">
+          <div style="display:flex;gap:6px;margin-bottom:8px;">
+            <button type="button" class="tile ${b.authTab === "token" ? "active" : ""}" data-br-authtab="token">Access Token</button>
+            <button type="button" class="tile ${b.authTab === "totp" ? "active" : ""}" data-br-authtab="totp">TOTP Login (Client ID + MPIN)</button>
+          </div>
+          ${b.authTab === "token" ? `
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              <input type="password" id="br-tok-in" class="search" style="flex:1;min-width:260px;" placeholder="Paste daily INDstocks access token (from indstocks.com/app/api-trading/access-tokens)">
+              <button type="button" class="btn btn-primary btn-sm" id="br-tok-connect">Verify &amp; Connect</button>
+            </div>` : `
+            <div class="trade-form-grid" style="grid-template-columns:repeat(4,minmax(0,1fr));gap:7px;align-items:end;">
+              <div class="field"><label>Client ID (x-api-key)</label><input id="br-totp-cid" autocomplete="off" placeholder="Client ID"></div>
+              <div class="field"><label>MPIN</label><input id="br-totp-mpin" type="password" autocomplete="off" placeholder="MPIN"></div>
+              <div class="field"><label>6-Digit TOTP</label><input id="br-totp-code" maxlength="6" class="mono" autocomplete="off" placeholder="123456"></div>
+              <div class="field"><button type="button" class="btn btn-primary btn-sm" id="br-totp-connect">Generate Token</button></div>
+            </div>
+            <div class="muted" style="font-size:10.5px;margin-top:5px;">Rate limit: 1 call/60s. Never stored to disk.</div>`}
+        </div>
+      </details>
+
+      ${b.mode === "connected" ? `
+        <div class="kpi-grid">
+          <div class="kpi"><div class="kpi-label">Available EQ CNC</div><div class="kpi-val pos">${inr(avl.eq_cnc)}</div><div class="kpi-sub">SOD ${inr(f.sod_balance, false, 0)}</div></div>
+          <div class="kpi"><div class="kpi-label">Available EQ MIS</div><div class="kpi-val">${inr(avl.eq_mis)}</div><div class="kpi-sub">MTF ${inr(avl.eq_mtf, false, 0)}</div></div>
+          <div class="kpi"><div class="kpi-label">Realized P&amp;L</div><div class="kpi-val ${clsPnL(f.realized_pnl)}">${inr(f.realized_pnl, true)}</div><div class="kpi-sub">Withdrawable ${inr(f.withdrawal_balance, false, 0)}</div></div>
+          <div class="kpi"><div class="kpi-label">Unrealized P&amp;L</div><div class="kpi-val ${clsPnL(f.unrealized_pnl)}">${inr(f.unrealized_pnl, true)}</div><div class="kpi-sub">Pledge ${inr(f.pledge_remained, false, 0)}</div></div>
+          <div class="kpi"><div class="kpi-label">Today Charges</div><div class="kpi-val warn">${inr((Number(f.brokerage)||0)+(Number(f.eq_charges)||0)+(Number(f.fno_charges)||0))}</div><div class="kpi-sub">Brok ${inr(f.brokerage, false, 0)} · EQ ${inr(f.eq_charges, false, 0)}</div></div>
+          <div class="kpi"><div class="kpi-label">Portfolio</div><div class="kpi-val">${b.holdings.length} <span class="muted" style="font-size:11px;">hold</span> · ${b.positions.length} <span class="muted" style="font-size:11px;">pos</span></div><div class="kpi-sub">Orders today: ${b.orders.length}</div></div>
+        </div>
+
+        <div class="broker-split">
+          <div class="panel">
+            <h3>Order Ticket <span class="muted" style="font-weight:400;">${effectiveDry ? "DRY-RUN" : "LIVE"}</span></h3>
+            <div class="broker-side-toggle">
+              <button type="button" class="broker-side-btn ${o.txnType === "BUY" ? "active-buy" : ""}" data-br-side="BUY">BUY</button>
+              <button type="button" class="broker-side-btn ${o.txnType === "SELL" ? "active-sell" : ""}" data-br-side="SELL">SELL</button>
+            </div>
+            <div class="field" style="margin-bottom:6px;">
+              <label>Symbol (search cached INDstocks master or type RELIANCE.NS)</label>
+              <div style="display:flex;gap:5px;">
+                <input id="br-ord-sym" list="ticker-datalist" class="mono" style="flex:1;" value="${esc(o.symbol)}" placeholder="RELIANCE.NS">
+                <button type="button" class="btn btn-sm" id="br-search-btn">Search</button>
+                <button type="button" class="btn btn-sm" id="br-quote-btn">Quote</button>
+              </div>
+              ${b.searchHits.length ? `<div class="broker-search-list">${b.searchHits.map(h => `<div class="broker-search-item" data-br-pick="${esc(h.trading_symbol)}|${esc(h.security_id)}|${esc(h.exchange)}"><span><b>${esc(h.trading_symbol)}</b> <span class="muted">${esc(h.exchange)} · ${esc(h.series || "")}</span></span><span class="mono dim">${esc(h.security_id)}</span></div>`).join("")}</div>` : ""}
+            </div>
+            <div class="trade-form-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;">
+              <div class="field"><label>Exchange</label><select data-br-in="exchange"><option value="NSE" ${o.exchange === "NSE" ? "selected" : ""}>NSE</option><option value="BSE" ${o.exchange === "BSE" ? "selected" : ""}>BSE</option></select></div>
+              <div class="field"><label>Security ID</label><input class="mono" data-br-in="securityId" value="${esc(o.securityId)}" placeholder="Auto from Quote"></div>
+              <div class="field"><label>Product</label><select data-br-in="product"><option value="CNC" ${o.product === "CNC" ? "selected" : ""}>CNC (Delivery)</option><option value="INTRADAY" ${o.product === "INTRADAY" ? "selected" : ""}>INTRADAY</option></select></div>
+              <div class="field"><label>Order Type</label><select data-br-in="orderType"><option value="LIMIT" ${o.orderType === "LIMIT" ? "selected" : ""}>LIMIT</option><option value="MARKET" ${o.orderType === "MARKET" ? "selected" : ""}>MARKET (→ prot. limit)</option></select></div>
+              <div class="field"><label>Qty</label><input type="number" min="1" step="1" class="mono" data-br-in="qty" value="${esc(o.qty)}"></div>
+              <div class="field"><label>Limit Price (₹)</label><input type="number" min="0" step="0.05" class="mono" ${o.orderType === "MARKET" ? "disabled placeholder='Market'" : ""} data-br-in="limitPrice" value="${esc(o.orderType === "MARKET" ? "" : o.limitPrice)}"></div>
+              <div class="field" style="grid-column:span 2;"><label>Remarks (max 100 chars)</label><input data-br-in="remarks" maxlength="100" value="${esc(o.remarks)}" placeholder="e.g. signal/RELIANCE/1D"></div>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;flex-wrap:wrap;">
+              <label class="trade-toggle" style="font-size:11.5px;">
+                <input type="checkbox" id="br-dry-toggle" ${effectiveDry ? "checked" : ""} ${liveSwitchDisabled}>
+                <span>Dry-Run Preview ${!b.liveEnabled ? "(locked — server flag off)" : ""}</span>
+              </label>
+              <span class="mono dim" style="font-size:11px;">Est: <b>${estVal > 0 ? inr(estVal, false, 0) : "—"}</b></span>
+            </div>
+            <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm" id="br-margin-btn">Check Margin</button>
+              <button type="button" class="btn ${effectiveDry ? "btn-primary" : (o.txnType === "SELL" ? "btn-sell" : "btn-buy")}" id="br-place-btn" style="flex:1;">${effectiveDry ? "Preview Order (Dry-Run)" : `Place LIVE ${o.txnType} Order`}</button>
+            </div>
+            ${b.margin ? `<div class="broker-msg info mono" style="font-size:10.8px;">Margin req: <b>${inr(b.margin.total_margin)}</b> · Avl: ${inr(b.margin.available_balance)} · Charges: <b>${inr(b.margin.charges && b.margin.charges.total_charges)}</b> (Brok ${inr(b.margin.charges && b.margin.charges.brokerage)})</div>` : ""}
+          </div>
+
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <div class="panel">
+              <h3>Live Quote &amp; 5-Level Depth <span class="muted" style="font-weight:400;">INDstocks REST</span></h3>
+              ${renderBrokerDepthHtml()}
+            </div>
+            <div class="panel">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+                <h3 style="margin:0;">Account</h3>
+                <div class="broker-subtabs">
+                  <button type="button" class="tile ${b.subtab === "holdings" ? "active" : ""}" data-br-subtab="holdings">Holdings (${b.holdings.length})</button>
+                  <button type="button" class="tile ${b.subtab === "positions" ? "active" : ""}" data-br-subtab="positions">Positions (${b.positions.length})</button>
+                  <button type="button" class="tile ${b.subtab === "orders" ? "active" : ""}" data-br-subtab="orders">Orders (${b.orders.length})</button>
+                  <button type="button" class="tile ${b.subtab === "trades" ? "active" : ""}" data-br-subtab="trades">Trades</button>
+                </div>
+              </div>
+              ${renderBrokerAccountTableHtml()}
+            </div>
+          </div>
+        </div>` : `
+        <div class="panel" style="color:var(--text-dim);font-size:12px;">
+          Connect your daily INDstocks access token (or use TOTP) above to load live quotes, 5-level depth, funds, Demat holdings, positions, orders, and margin calculations.
+        </div>`}`;
+  }
+
+  // ---------------- PAGE 8: UPDATES JOURNAL (HARDCODED TIMELINE ONLY) ----------------
   const REPO_CHANGELOG = [
+    { date: "2026-12-30", cat: "feat", title: "INDstocks (INDmoney) Broker Interface & Local Bridge Server", body: "Added scanner/indstocks.py (official api-docs.indstocks.com client: token/TOTP auth, cached instruments CSV, live quotes/depth/historical, funds, holdings, positions, margin, dry-run/live orders with static-IP & risk guards), server.py (localhost CSRF-protected bridge preserving all existing pages), and a new Broker page (#broker) with optional Live LTP refresh and one-click Trade links from Live Screener rows.", files: "scanner/indstocks.py, server.py, .env.example, web/index.template.html, web/styles.css, web/app.js, tests/test_indstocks.py" },
     { date: "2026-12-30", cat: "feat", title: "Default Gold Page to 22K (916) for Qatar-to-India Carry", body: "Switched the Gold page default purity from 24K to 22K (916, factor 22/24) across QAR/USD/INR pricing, planner, snapshot, dip ladder, scenarios, Gulf lot chips, and India landed comparison, while keeping 24K/21K/18K selectable. Clearly labeled GC=F as 24K reference, highlighted the active purity in Doha Purity grid, renamed Dealer Spread to Spread / Making (%), bumped storage to signal_metals_v3 (migrating v2 values), and kept the USD/QAR peg badge fixed to PEG.", files: "web/app.js, web/styles.css, tests/test_metals_and_render.py, README.md" },
     { date: "2026-12-29", cat: "feat", title: "Qatar-Focused Gold Page (QAR, USD & INR)", body: "Added QAR=X (USD/QAR 3.64 peg) to scanner/metals.py and rebuilt the Gold terminal for buying gold in Qatar: 0% VAT basis, configurable Doha dealer spread, 24K/22K/21K/18K purity rates, QAR/USD/INR across KPIs, planner, snapshot, scenarios, and Gulf lot sizes (8g Sovereign, 1 Tola), live comparison vs India landed cost, and CBIC 2026 India baggage rules reference.", files: "scanner/metals.py, web/app.js, web/styles.css, tests/test_metals_and_render.py" },
     { date: "2026-12-29", cat: "feat", title: "Removed Silver Page & Minimalised Gold Page", body: "Removed the Silver tab, page section, styles, and SILVERBEES.NS/silver RSS fetches. Rebuilt the Gold page into a compact terminal layout (single-line header, collapsible basis/tax settings, tight KPIs & action snapshot, compact news list, collapsible vehicles table) while keeping every functional value, chart, factor score, scenario, and macro driver.", files: "web/index.template.html, web/styles.css, web/app.js, scanner/metals.py" },
@@ -3337,6 +3966,36 @@ window.__SIGNAL_DATA__ = {"meta":{"updated_utc":"2026-12-30 17:41 UTC","updated_
     const blob = new Blob([[...state.watchlist].sort().join("\n") + "\n"], { type: "text/plain" });
     const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "watchlist.txt"; a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 500);
+  });
+  document.getElementById("sc-ind-refresh").addEventListener("click", refreshScreenerLiveQuotes);
+  document.getElementById("br-conf-cancel").addEventListener("click", closeBrokerConfirm);
+  document.getElementById("br-conf-submit").addEventListener("click", executePendingBrokerAction);
+  document.getElementById("broker-confirm-modal").addEventListener("click", e => { if (e.target.id === "broker-confirm-modal") closeBrokerConfirm(); });
+
+  // INDstocks Broker inputs (keep focus intact for text/number fields)
+  document.addEventListener("input", e => {
+    const inp = e.target.closest("[data-br-in]");
+    if (!inp || inp.tagName === "SELECT") return;
+    state.broker.order[inp.dataset.brIn] = inp.value;
+    if (inp.dataset.brIn === "symbol") state.broker.order.securityId = "";
+  });
+  document.addEventListener("input", e => {
+    if (e.target && e.target.id === "br-ord-sym") {
+      state.broker.order.symbol = e.target.value;
+      state.broker.order.securityId = "";
+    }
+  });
+  document.addEventListener("change", e => {
+    const sel = e.target.closest("select[data-br-in]");
+    if (sel) {
+      state.broker.order[sel.dataset.brIn] = sel.value;
+      renderBrokerPage();
+      return;
+    }
+    if (e.target && e.target.id === "br-dry-toggle") {
+      state.broker.order.dryRun = !state.broker.liveEnabled || e.target.checked;
+      renderBrokerPage();
+    }
   });
 
   // Live Metal Planner inputs (no focus loss — updates dynamic containers only)
@@ -3472,6 +4131,152 @@ window.__SIGNAL_DATA__ = {"meta":{"updated_utc":"2026-12-30 17:41 UTC","updated_
       renderGuideSim(); return;
     }
 
+    if ((m = el("[data-jump-broker]"))) {
+      const [tk, side, tf] = m.dataset.jumpBroker.split("|");
+      jumpToBroker(tk, side || "BUY", tf || "1D"); return;
+    }
+    if ((m = el("[data-br-authtab]"))) { state.broker.authTab = m.dataset.brAuthtab; renderBrokerPage(); return; }
+    if ((m = el("[data-br-subtab]"))) {
+      state.broker.subtab = m.dataset.brSubtab;
+      renderBrokerPage(); return;
+    }
+    if ((m = el("[data-br-tradeseg]"))) {
+      state.broker.tradeSegment = m.dataset.brTradeseg;
+      brokerFetch(`/api/indstocks/trades?segment=${encodeURIComponent(state.broker.tradeSegment)}`)
+        .then(r => { state.broker.trades = Array.isArray(r.data) ? r.data : []; renderBrokerPage(); })
+        .catch(err => { state.broker.msg = { kind: "err", text: err.message }; renderBrokerPage(); });
+      return;
+    }
+    if ((m = el("[data-br-side]"))) { state.broker.order.txnType = m.dataset.brSide; renderBrokerPage(); return; }
+    if ((m = el("[data-br-pick]"))) {
+      const [sym, secId, ex] = m.dataset.brPick.split("|");
+      state.broker.order.symbol = sym;
+      state.broker.order.securityId = secId;
+      state.broker.order.exchange = ex || "NSE";
+      state.broker.searchHits = [];
+      fetchBrokerQuote(`${ex || "NSE"}_${secId}`);
+      return;
+    }
+    if ((m = el("[data-br-prefill]"))) {
+      const [sym, secId, side, ex, avg] = m.dataset.brPrefill.split("|");
+      state.broker.order.symbol = sym;
+      state.broker.order.securityId = secId;
+      state.broker.order.txnType = side || "SELL";
+      state.broker.order.exchange = ex || "NSE";
+      state.broker.order.limitPrice = avg ? String(Number(Number(avg).toFixed(2))) : "";
+      fetchBrokerQuote(`${ex || "NSE"}_${secId}`);
+      return;
+    }
+    if ((m = el("[data-br-cancel]"))) {
+      const [oid, seg] = m.dataset.brCancel.split("|");
+      const dryRun = !state.broker.liveEnabled || state.broker.order.dryRun;
+      openBrokerConfirm({
+        label: `Cancel ${oid}`,
+        endpoint: "/api/indstocks/order/cancel",
+        summary: `Order ${oid} (${seg})`,
+        payload: { order_id: oid, segment: seg, dry_run: dryRun },
+      });
+      return;
+    }
+    if (el("#br-tok-connect")) {
+      const tokEl = document.getElementById("br-tok-in");
+      const tok = tokEl ? tokEl.value.trim() : "";
+      if (!tok) { state.broker.msg = { kind: "err", text: "Paste your daily INDstocks access token first." }; renderBrokerPage(); return; }
+      brokerFetch("/api/indstocks/session", { method: "POST", body: JSON.stringify({ access_token: tok }) })
+        .then(res => {
+          state.broker.tokenConfigured = true;
+          state.broker.tokenMask = res.token_mask || "";
+          state.broker.profile = res.profile || null;
+          state.broker.mode = "connected";
+          state.broker.msg = { kind: "ok", text: "Connected to INDstocks (token stored in server RAM only)." };
+          return refreshBrokerAll({ quiet: true });
+        })
+        .catch(err => { state.broker.msg = { kind: "err", text: err.message }; renderBrokerPage(); });
+      return;
+    }
+    if (el("#br-totp-connect")) {
+      const cid = (document.getElementById("br-totp-cid") || {}).value || "";
+      const mpin = (document.getElementById("br-totp-mpin") || {}).value || "";
+      const totp = (document.getElementById("br-totp-code") || {}).value || "";
+      brokerFetch("/api/indstocks/token/totp", { method: "POST", body: JSON.stringify({ client_id: cid, mpin, totp }) })
+        .then(res => {
+          state.broker.tokenConfigured = true;
+          state.broker.tokenMask = res.token_mask || "";
+          state.broker.profile = res.profile || null;
+          state.broker.mode = "connected";
+          state.broker.msg = { kind: "ok", text: "Daily token generated via TOTP & connected." };
+          return refreshBrokerAll({ quiet: true });
+        })
+        .catch(err => { state.broker.msg = { kind: "err", text: err.message }; renderBrokerPage(); });
+      return;
+    }
+    if (el("#br-disconnect")) {
+      brokerFetch("/api/indstocks/session", { method: "DELETE" })
+        .then(() => {
+          state.broker.tokenConfigured = false;
+          state.broker.tokenMask = "";
+          state.broker.mode = "offline";
+          state.broker.profile = null;
+          state.broker.funds = null;
+          state.broker.holdings = [];
+          state.broker.positions = [];
+          state.broker.orders = [];
+          state.broker.trades = [];
+          state.broker.msg = { kind: "info", text: "Disconnected — token cleared from server RAM." };
+          syncBrokerChrome();
+          renderBrokerPage();
+        });
+      return;
+    }
+    if (el("#br-refresh-all")) { refreshBrokerAll({ quiet: false }); return; }
+    if (el("#br-refresh-inst")) {
+      state.broker.msg = { kind: "info", text: "Refreshing equity instruments CSV…" };
+      renderBrokerPage();
+      brokerFetch("/api/indstocks/instruments/refresh", { method: "POST", body: JSON.stringify({ source: "equity" }) })
+        .then(r => { state.broker.msg = { kind: "ok", text: `Cached ${r.count} equity instruments.` }; renderBrokerPage(); })
+        .catch(err => { state.broker.msg = { kind: "err", text: err.message }; renderBrokerPage(); });
+      return;
+    }
+    if (el("#br-search-btn")) {
+      const q = (document.getElementById("br-ord-sym") || {}).value || state.broker.order.symbol;
+      state.broker.order.symbol = q;
+      brokerFetch(`/api/indstocks/instruments/search?q=${encodeURIComponent(q)}&limit=15`)
+        .then(r => { state.broker.searchHits = r.data || []; renderBrokerPage(); })
+        .catch(err => { state.broker.msg = { kind: "err", text: err.message }; renderBrokerPage(); });
+      return;
+    }
+    if (el("#br-quote-btn")) {
+      const q = (document.getElementById("br-ord-sym") || {}).value || state.broker.order.symbol;
+      state.broker.order.symbol = q;
+      fetchBrokerQuote(q); return;
+    }
+    if (el("#br-margin-btn")) { checkBrokerMargin(); return; }
+    if (el("#br-place-btn")) {
+      const o = state.broker.order;
+      const dryRun = !state.broker.liveEnabled || o.dryRun;
+      const qty = Math.max(1, parseInt(o.qty, 10) || 0);
+      const refPx = (state.broker.quote && Number(state.broker.quote.live_price)) || liveClose(o.symbol) || null;
+      const payload = {
+        txn_type: o.txnType,
+        exchange: o.exchange,
+        segment: o.segment,
+        product: o.product,
+        order_type: o.orderType,
+        security_id: String(o.securityId || "").trim(),
+        qty,
+        remarks: o.remarks || "",
+        dry_run: dryRun,
+      };
+      if (o.orderType === "LIMIT") payload.limit_price = Number(o.limitPrice) || 0;
+      else if (refPx) payload.ref_price = refPx;
+      openBrokerConfirm({
+        label: `${o.txnType} ${qty} ${o.symbol || o.securityId}`,
+        endpoint: "/api/indstocks/order",
+        summary: `${o.txnType} ${qty} × ${o.symbol} (${o.exchange}/${o.product}/${o.orderType}${o.orderType === "LIMIT" ? " @ ₹" + num(payload.limit_price) : ""})`,
+        payload,
+      });
+      return;
+    }
     if ((m = el("[data-jump-bt]"))) {
       const [tk, tf] = m.dataset.jumpBt.split("|");
       document.getElementById("bt-search").value = tk;
@@ -3557,8 +4362,9 @@ window.__SIGNAL_DATA__ = {"meta":{"updated_utc":"2026-12-30 17:41 UTC","updated_
   initSelectors();
   renderHealthHeader();
   loadBtSummary();
+  probeBrokerServer();
   const h = (location.hash || "").replace("#", "");
-  switchPage(["screener","backtest","universe","gold","trades","guide","changelog"].includes(h) ? h : "screener");
+  switchPage(["screener","backtest","universe","gold","broker","trades","guide","changelog"].includes(h) ? h : "screener");
 })();
 </script>
 </body>

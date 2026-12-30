@@ -651,6 +651,83 @@
     background: #fff; box-shadow: 0 0 6px #fff;
   }
 
+  /* INDstocks Broker Terminal */
+  .broker-dot {
+    width: 7px; height: 7px; border-radius: 50%; display: inline-block;
+    background: #64748b; margin-right: 1px;
+  }
+  .broker-dot.connected { background: var(--buy); box-shadow: 0 0 6px rgba(16,185,129,.7); }
+  .broker-dot.live { background: #f43f5e; box-shadow: 0 0 7px rgba(244,63,94,.8); }
+  nav.tabs button[data-page="broker"].active {
+    background: rgba(56,189,248,.14); color: #7dd3fc; border-color: rgba(56,189,248,.45);
+  }
+  .broker-hero {
+    background: var(--surface); border: 1px solid rgba(56,189,248,.38); border-radius: 10px;
+    padding: 9px 13px; margin-bottom: 8px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  }
+  .broker-hero h2 { margin: 0; font-size: 16px; display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .broker-mode-pill {
+    font-size: 9.5px; font-weight: 800; padding: 2px 7px; border-radius: 99px; letter-spacing: .3px; text-transform: uppercase;
+  }
+  .broker-mode-pill.dry { background: rgba(56,189,248,.15); color: #7dd3fc; border: 1px solid rgba(56,189,248,.4); }
+  .broker-mode-pill.live { background: var(--sell-bg); color: #fda4af; border: 1px solid var(--sell-bd); }
+  .broker-mode-pill.off { background: rgba(100,116,139,.18); color: #94a3b8; border: 1px solid rgba(100,116,139,.35); }
+  .broker-split {
+    display: grid; grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.35fr); gap: 8px; align-items: start;
+  }
+  .broker-split > .panel, .broker-split > div { min-width: 0; }
+  .broker-side-toggle { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 8px; }
+  .broker-side-btn {
+    border: 1px solid var(--border); background: var(--bg); color: var(--text-dim);
+    border-radius: 7px; padding: 7px 10px; font-weight: 800; font-size: 12px; cursor: pointer;
+  }
+  .broker-side-btn.active-buy { background: var(--buy-bg); color: var(--buy); border-color: var(--buy-bd); }
+  .broker-side-btn.active-sell { background: var(--sell-bg); color: #fda4af; border-color: var(--sell-bd); }
+  .broker-subtabs { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; }
+  .broker-msg {
+    margin-top: 7px; padding: 7px 9px; border-radius: 7px; font-size: 11.2px;
+    border: 1px solid var(--border); background: var(--bg); word-break: break-word;
+  }
+  .broker-msg.ok { border-color: var(--buy-bd); color: #6ee7b7; background: rgba(16,185,129,.08); }
+  .broker-msg.err { border-color: var(--sell-bd); color: #fda4af; background: rgba(244,63,94,.08); }
+  .broker-msg.info { border-color: rgba(56,189,248,.35); color: #bae6fd; background: rgba(56,189,248,.07); }
+  .broker-search-list {
+    margin-top: 4px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg);
+    max-height: 170px; overflow-y: auto;
+  }
+  .broker-search-item {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    padding: 5px 8px; font-size: 11.2px; cursor: pointer; border-bottom: 1px solid rgba(34,48,75,.4);
+  }
+  .broker-search-item:last-child { border-bottom: none; }
+  .broker-search-item:hover { background: var(--surface-2); }
+  .depth-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 6px; }
+  .depth-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+  .depth-table th, .depth-table td { padding: 3px 6px; border-bottom: 1px solid rgba(34,48,75,.4); }
+  .depth-bar { height: 6px; border-radius: 99px; overflow: hidden; display: flex; background: var(--bg); margin-top: 6px; }
+  .depth-bar .b { background: rgba(16,185,129,.75); }
+  .depth-bar .s { background: rgba(244,63,94,.75); }
+  .broker-offline-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+    padding: 16px 18px; max-width: 900px;
+  }
+  .broker-code {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 7px;
+    padding: 9px 11px; font-family: var(--font-mono); font-size: 11.5px; overflow-x: auto; margin: 8px 0;
+  }
+  .order-confirm-pre {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 7px;
+    padding: 9px 11px; font-family: var(--font-mono); font-size: 11px; max-height: 220px; overflow: auto;
+    margin: 8px 0; white-space: pre-wrap;
+  }
+  .live-ltp-tag {
+    font-size: 8.8px; font-weight: 800; color: #7dd3fc; margin-left: 3px;
+  }
+  @media (max-width: 980px) {
+    .broker-split { grid-template-columns: 1fr; }
+  }
+
   /* Pager & Modals */
   .pager {
     display: flex; align-items: center; justify-content: space-between;

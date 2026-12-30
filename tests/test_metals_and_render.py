@@ -43,3 +43,7 @@ def test_build_html_inlines_assets_and_escapes_script_close():
     assert 'LS_METALS = "signal_metals_v3"' in html
     assert "22K (916 — India Carry)" in html
     assert "Spread / Making (%)" in html
+    assert 'id="page-broker"' in html
+    assert 'id="broker-confirm-modal"' in html
+    assert "/api/indstocks/order" in html
+
