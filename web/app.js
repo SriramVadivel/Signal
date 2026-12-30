@@ -16,7 +16,7 @@
   const LS_SCORE = "signal_score_cfg_v1";
   const LS_BTSL = "signal_bt_sl_v1";
   const LS_WL = "signal_watchlist_v1";
-  const LS_METALS = "signal_metals_v2";
+  const LS_METALS = "signal_metals_v3";
 
   const LIVE_MAP = new Map();
   for (const r of (D.screener || [])) LIVE_MAP.set(r.t, r);
@@ -107,7 +107,7 @@
         priceMode: "qatar",
         spreadPct: 1.5,
         customRateQar: "",
-        purity: "24k",
+        purity: "22k",
         indiaDutyPct: 15,
         indiaGstPct: 3,
       },
@@ -116,13 +116,22 @@
   function loadMetalsCfg() {
     const def = defaultMetalsCfg();
     try {
-      const rawV2 = localStorage.getItem(LS_METALS);
-      if (rawV2) {
-        const p = JSON.parse(rawV2);
+      const rawV3 = localStorage.getItem(LS_METALS);
+      if (rawV3) {
+        const p = JSON.parse(rawV3);
         const g = p.gold || {};
         const mode = ["qatar", "spot", "custom"].includes(g.priceMode) ? g.priceMode : "qatar";
-        const purity = ["24k", "22k", "21k", "18k"].includes(g.purity) ? g.purity : "24k";
+        const purity = ["24k", "22k", "21k", "18k"].includes(g.purity) ? g.purity : "22k";
         return { gold: { ...def.gold, ...g, priceMode: mode, purity } };
+      }
+      const rawV2 = localStorage.getItem("signal_metals_v2");
+      if (rawV2) {
+        const p2 = JSON.parse(rawV2);
+        const g2 = p2.gold || {};
+        const mode = ["qatar", "spot", "custom"].includes(g2.priceMode) ? g2.priceMode : "qatar";
+        const migrated = { ...def.gold, ...g2, priceMode: mode, purity: "22k" };
+        localStorage.setItem(LS_METALS, JSON.stringify({ gold: migrated }));
+        return { gold: migrated };
       }
       const rawV1 = localStorage.getItem("signal_metals_v1");
       if (rawV1) {
@@ -1433,7 +1442,7 @@
   }
 
   function calcGoldRates(priceUsd, usdQar, usdInr, spreadPct, purityKey, mode, customRateQar, indiaDutyPct, indiaGstPct) {
-    const pInfo = GOLD_PURITY[purityKey] || GOLD_PURITY["24k"];
+    const pInfo = GOLD_PURITY[purityKey] || GOLD_PURITY["22k"];
     const pf = pInfo.factor;
     const fxQar = usdQar > 0 ? usdQar : QAR_PEG;
     const fxInr = usdInr > 0 ? usdInr : 92.88;
@@ -1611,7 +1620,7 @@
 
         <div class="metal-split">
           <div class="panel">
-            <h3>Planner · Qatar <span class="muted" style="font-weight:400;">localStorage · 0% VAT</span></h3>
+            <h3>Planner · Qatar <span class="muted" style="font-weight:400;">localStorage · 0% VAT · <span id="m-planner-purity">22K</span></span></h3>
             <div class="trade-form-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;align-items:start;">
               <div class="field">
                 <label>Target (g)</label>
@@ -1646,15 +1655,15 @@
                   <div class="field">
                     <label>Purity (Doha Souq)</label>
                     <select data-m-in="gold|purity">
+                      <option value="22k" ${cfg.purity === "22k" ? "selected" : ""}>22K (916 — India Carry)</option>
                       <option value="24k" ${cfg.purity === "24k" ? "selected" : ""}>24K (999 Bullion)</option>
-                      <option value="22k" ${cfg.purity === "22k" ? "selected" : ""}>22K (916 Jewellery)</option>
                       <option value="21k" ${cfg.purity === "21k" ? "selected" : ""}>21K (875 Gulf Std)</option>
                       <option value="18k" ${cfg.purity === "18k" ? "selected" : ""}>18K (750)</option>
                     </select>
                   </div>
                   <div class="field">
-                    <label>Dealer Spread (%)</label>
-                    <input type="number" min="0" max="15" step="0.25" class="mono" data-m-in="gold|spreadPct" value="${esc(cfg.spreadPct)}">
+                    <label>Spread / Making (%)</label>
+                    <input type="number" min="0" max="35" step="0.25" class="mono" data-m-in="gold|spreadPct" value="${esc(cfg.spreadPct)}">
                   </div>
                   <div class="field">
                     <label>Custom Rate (QAR/g)</label>
@@ -1734,13 +1743,15 @@
       : (cfg.priceMode === "custom" && Number(cfg.customRateQar) > 0 ? "Custom" : `Spot+${r.spreadPct}%`);
     const basisEl = document.getElementById("m-basis-lbl");
     if (basisEl) basisEl.textContent = `${priceModeLbl} · ${r.purityLabel}`;
+    const planPurEl = document.getElementById("m-planner-purity");
+    if (planPurEl) planPurEl.textContent = r.purityLabel;
     const sig = m.signal || {};
     const etf = m.etf || {};
 
     // 1. Compact Header Strip
     document.getElementById("m-hero-gold").innerHTML = `
       <div class="metal-hero">
-        <h2><span class="metal-dot gold" style="width:9px;height:9px;"></span>Gold · Qatar ${srcBadge} <span class="mono dim" style="font-size:11.5px;font-weight:500;">${usd(m.price_usd, 2)}/oz (${pct(m.chg_1d)}) · ${qar(effQar, false, 2)}/g · ${usd(effUsd, 2)}/g · ${inr(effInr, false, 0)}/g · ${esc(r.purityLabel)} (${esc(priceModeLbl)}) · ${esc(data.updated_ist || "—")} IST</span></h2>
+        <h2><span class="metal-dot gold" style="width:9px;height:9px;"></span>Gold · Qatar · ${esc(r.purityLabel)} ${srcBadge} <span class="mono dim" style="font-size:11.5px;font-weight:500;">${qar(effQar, false, 2)}/g · ${usd(effUsd, 2)}/g · ${inr(effInr, false, 0)}/g (${esc(priceModeLbl)}) · Spot 24K ${usd(m.price_usd, 2)}/oz (${pct(m.chg_1d)}) · ${esc(data.updated_ist || "—")} IST</span></h2>
         <div class="verdict-box">
           <span class="verdict-pill ${acc.cls}" title="${esc(acc.summary)}">${esc(acc.verdict)} · ${acc.total}/100</span>
         </div>
@@ -1751,8 +1762,8 @@
     const saveCls = r.savingsPct >= 0 ? "pos" : "neg";
     const saveWord = r.savingsPct >= 0 ? "Save" : "Markup";
     document.getElementById("m-kpis-gold").innerHTML = `
-      <div class="kpi"><div class="kpi-label">Qatar (${esc(priceModeLbl)} · ${esc(r.purityLabel)})</div><div class="kpi-val" style="color:${accent};">${qar(effQar, false, 2)}<span class="muted" style="font-size:11px;font-weight:500;">/g</span></div><div class="kpi-sub">${usd(effUsd, 2)}/g · ${inr(effInr, false, 0)}/g · <span style="white-space:nowrap;">10g ${qar(effQar * 10, false, 0)}</span></div></div>
-      <div class="kpi"><div class="kpi-label">Spot (GC=F · 24K)</div><div class="kpi-val">${usd(m.price_usd, 2)}</div><div class="kpi-sub"><span style="white-space:nowrap;">1D <span class="${clsPnL(m.chg_1d)}">${pct(m.chg_1d)}</span></span> · <span style="white-space:nowrap;">1M <span class="${clsPnL(m.chg_1m)}">${pct(m.chg_1m)}</span></span> · <span style="white-space:nowrap;">1Y <span class="${clsPnL(m.chg_1y)}">${pct(m.chg_1y, 1)}</span></span></div></div>
+      <div class="kpi"><div class="kpi-label">Qatar ${esc(r.purityLabel)} (${esc(priceModeLbl)})</div><div class="kpi-val" style="color:${accent};">${qar(effQar, false, 2)}<span class="muted" style="font-size:11px;font-weight:500;">/g</span></div><div class="kpi-sub">${usd(effUsd, 2)}/g · ${inr(effInr, false, 0)}/g · <span style="white-space:nowrap;">10g ${qar(effQar * 10, false, 0)}</span></div></div>
+      <div class="kpi"><div class="kpi-label">Spot (GC=F · 24K Ref)</div><div class="kpi-val">${usd(m.price_usd, 2)}</div><div class="kpi-sub"><span style="white-space:nowrap;">1D <span class="${clsPnL(m.chg_1d)}">${pct(m.chg_1d)}</span></span> · <span style="white-space:nowrap;">1M <span class="${clsPnL(m.chg_1m)}">${pct(m.chg_1m)}</span></span> · <span style="white-space:nowrap;">1Y <span class="${clsPnL(m.chg_1y)}">${pct(m.chg_1y, 1)}</span></span></div></div>
       <div class="kpi"><div class="kpi-label">vs India Landed (${esc(r.purityLabel)})</div><div class="kpi-val ${saveCls}">${saveWord} ${Math.abs(r.savingsPct).toFixed(1)}%</div><div class="kpi-sub">IN ${inr(r.indiaLandedInr, false, 0)}/g · <span style="white-space:nowrap;">Δ ${inr(r.savingsInr, true, 0)}/g</span> · <span style="white-space:nowrap;">0% QA VAT</span></div></div>
       <div class="kpi"><div class="kpi-label">vs 52W High</div><div class="kpi-val ${clsPnL(m.dd_52w)}">${pct(m.dd_52w, 1)}</div><div class="kpi-sub">${usd(m.low_52w, 0)} – ${usd(m.high_52w, 0)} / oz</div></div>
       <div class="kpi"><div class="kpi-label">RSI(14) &amp; Signal</div><div class="kpi-val">${m.rsi14 != null ? m.rsi14.toFixed(1) : "—"} <span class="sig-pill ${sigClass(sig.s)}" style="vertical-align:middle;">${esc(sigText(sig.s))}</span></div><div class="kpi-sub">${esc(etf.ticker || "GOLDBEES")}: ${inr(etf.price, false, 2)} (${esc(sigText(etf.s))})</div></div>
@@ -1760,17 +1771,18 @@
 
     // 3. Action Snapshot (QAR primary + USD & INR sub-lines)
     const pr = r.purityRatesQar;
+    const purityOrder = [["22k", "22K"], ["24k", "24K"], ["21k", "21K"], ["18k", "18K"]];
     document.getElementById("m-answer-gold").innerHTML = `
-      <h3>Snapshot <span class="muted" style="font-weight:400;">${remG.toLocaleString("en-US")} g left · 0% QA VAT vs ~${r.indiaMarkupPct.toFixed(1)}% IN tax</span></h3>
+      <h3>Snapshot · ${esc(r.purityFull)} <span class="muted" style="font-weight:400;">${remG.toLocaleString("en-US")} g left · 0% QA VAT vs ~${r.indiaMarkupPct.toFixed(1)}% IN tax</span></h3>
       <div class="metal-ans-grid">
         <div class="metal-ans-card">
-          <div class="l">Holding Value</div>
+          <div class="l">Holding Value (${esc(r.purityLabel)})</div>
           <div class="v">${qar(curValQar, false, 0)}</div>
           <div class="s tri-ccy">${usd(curValUsd, 0)} · ${inr(curValInr, false, 0)}</div>
           <div class="s">${unrlQar != null ? `P&amp;L <b class="${clsPnL(unrlQar)}">${qar(unrlQar, true, 0)}</b> <span class="dim">(${usd(unrlUsd, 0, true)} · ${inr(unrlInr, true, 0)})</span>` : (currentG === 0 ? "0 g held" : "Set avg buy (QAR/g)")}</div>
         </div>
         <div class="metal-ans-card">
-          <div class="l">Cost Remaining</div>
+          <div class="l">Cost Remaining (${esc(r.purityLabel)})</div>
           <div class="v" style="color:${accent};">${qar(remCostQar, false, 0)}</div>
           <div class="s tri-ccy">${usd(remCostUsd, 0)} · ${inr(remCostInr, false, 0)}</div>
           <div class="s">${remG.toLocaleString("en-US")} g @ ${qar(effQar, false, 2)}/g</div>
@@ -1788,18 +1800,15 @@
           <div class="s">${remG > 0 && sipMonths > 0 ? `~${sipMonths} mo (${(sipMonths/12).toFixed(1)}y)` : (remG === 0 ? "Goal hit" : "—")}</div>
         </div>
         <div class="metal-ans-card">
-          <div class="l">Dip Ladder (QAR/g)</div>
+          <div class="l">Dip Ladder (${esc(r.purityLabel)} QAR/g)</div>
           <div class="v" style="font-size:12px;">${num(effQar, 1)} / ${num(effQar*0.95, 1)} / ${num(effQar*0.9, 1)}</div>
-          <div class="s tri-ccy">$/oz: ${num(m.price_usd, 0)} / ${num((m.price_usd||0)*0.95, 0)} / ${num((m.price_usd||0)*0.9, 0)}</div>
+          <div class="s tri-ccy">24K $/oz: ${num(m.price_usd, 0)} / ${num((m.price_usd||0)*0.95, 0)} / ${num((m.price_usd||0)*0.9, 0)}</div>
           <div class="s">40% Now · 30% −5% · 30% −10%</div>
         </div>
         <div class="metal-ans-card">
           <div class="l">Doha Purity (QAR/g)</div>
           <div class="purity-row mono">
-            <span><b>24K</b> ${num(pr["24k"], 1)}</span>
-            <span><b>22K</b> ${num(pr["22k"], 1)}</span>
-            <span><b>21K</b> ${num(pr["21k"], 1)}</span>
-            <span><b>18K</b> ${num(pr["18k"], 1)}</span>
+            ${purityOrder.map(([k, lbl]) => `<span class="${r.purityKey === k ? "active-purity" : ""}"><b>${lbl}</b> ${num(pr[k], 1)}</span>`).join("")}
           </div>
           <div class="s">Vol ${m.volatility_30d != null ? m.volatility_30d.toFixed(1) + "%" : "—"} · ATR ${m.atr_pct != null ? m.atr_pct.toFixed(2) + "%" : "—"} · ADX ${m.adx14 ?? "—"} · 3M <b class="${clsPnL(m.chg_3m)}">${pct(m.chg_3m, 1)}</b></div>
         </div>
@@ -1828,8 +1837,8 @@
       const d = macro[key];
       if (!d) return "";
       const c1m = d.chg_1m ?? 0;
-      let imp = "neutral", impLbl = key === "qar" && Math.abs(c1m) < 0.2 ? "PEG" : "FLAT";
-      if (Math.abs(c1m) >= 0.4) {
+      let imp = "neutral", impLbl = key === "qar" ? "PEG" : "FLAT";
+      if (key !== "qar" && Math.abs(c1m) >= 0.4) {
         const upIsGood = !inv;
         imp = (c1m > 0 ? upIsGood : !upIsGood) ? "tailwind" : "headwind";
         impLbl = imp === "tailwind" ? "BULL" : "BEAR";
@@ -1843,10 +1852,13 @@
           : d.unit === "$/lb" ? "$" + num(d.price, 2)
           : num(d.price, 2))
         : "—";
+      const subHtml = key === "qar"
+        ? `<span>Official QCB peg</span><span>${esc(corr)}</span>`
+        : `<span>1D <b class="${clsPnL(d.chg_1d)}">${pct(d.chg_1d, 2)}</b> · 1M <b class="${clsPnL(d.chg_1m)}">${pct(d.chg_1m, 1)}</b></span><span>${esc(corr)}</span>`;
       return `<div class="macro-card ${hl}">
         <div class="macro-head"><span>${esc(d.label)}</span><span class="imp-badge ${imp}">${impLbl}</span></div>
         <div class="macro-val">${valStr}</div>
-        <div class="macro-sub"><span>1D <b class="${clsPnL(d.chg_1d)}">${pct(d.chg_1d, 2)}</b> · 1M <b class="${clsPnL(d.chg_1m)}">${pct(d.chg_1m, 1)}</b></span><span>${esc(corr)}</span></div>
+        <div class="macro-sub">${subHtml}</div>
       </div>`;
     };
     const macroCardsHtml = [
@@ -1893,8 +1905,8 @@
     document.getElementById("m-dynamic-gold").innerHTML = `
       <div class="guide-grid">
         <div class="panel">
-          <h3>1Y Price (USD/oz) <span class="muted" style="font-weight:400;">6M <b class="${clsPnL(m.chg_6m)}">${pct(m.chg_6m, 1)}</b> · SMA50/200</span></h3>
-          <div class="chart-box" style="margin:0;">${buildMetalPriceSvg(m.history, m.sma50, m.sma200, accent, "Gold GC=F")}</div>
+          <h3>1Y Spot (GC=F · 24K USD/oz) <span class="muted" style="font-weight:400;">6M <b class="${clsPnL(m.chg_6m)}">${pct(m.chg_6m, 1)}</b> · SMA50/200</span></h3>
+          <div class="chart-box" style="margin:0;">${buildMetalPriceSvg(m.history, m.sma50, m.sma200, accent, "Gold GC=F (24K ref)")}</div>
         </div>
         <div class="panel">
           <h3>Gold : Silver Ratio <span class="mono" style="color:${gsrVal >= 80 ? "var(--buy)" : gsrVal <= 60 ? "#fbbf24" : "var(--text-dim)"};">${gsrVal > 0 ? gsrVal.toFixed(2) + "×" : "—"}</span> <span class="muted" style="font-weight:400;font-size:10px;">1Y avg ${gsr.avg_1y != null ? gsr.avg_1y.toFixed(1) + "×" : "—"}</span></h3>
@@ -1936,7 +1948,7 @@
           <div class="lot-grid">
             ${lotSizes.map(l => {
               const lQ = l.g * effQar, lU = l.g * effUsd, lI = l.g * effInr;
-              return `<div class="lot-chip"><div class="lot-lbl">${esc(l.lbl)}</div><div class="lot-qar mono">${qar(lQ, false, l.g >= 100 ? 0 : 1)}</div><div class="lot-sub mono">${usd(lU, l.g >= 100 ? 0 : 1)} · ${inr(lI, false, 0)}</div></div>`;
+              return `<div class="lot-chip"><div class="lot-lbl">${esc(l.lbl)} · ${esc(r.purityLabel)}</div><div class="lot-qar mono">${qar(lQ, false, l.g >= 100 ? 0 : 1)}</div><div class="lot-sub mono">${usd(lU, l.g >= 100 ? 0 : 1)} · ${inr(lI, false, 0)}</div></div>`;
             }).join("")}
           </div>
         </div>
@@ -1954,24 +1966,24 @@
       </div>
 
       <details class="gold-fold">
-        <summary><span><b>Buying Gold in Qatar — Vehicles &amp; Rules</b> · 0% VAT · CBIC 2026 India Carry</span><span class="muted">5 options</span></summary>
+        <summary><span><b>Buying Gold in Qatar — 22K Carry, Vehicles &amp; Rules</b> · 0% VAT · CBIC 2026</span><span class="muted">5 options</span></summary>
         <div class="gold-fold-body">
           <div class="gold-tips">
+            <span class="gold-tip"><b>22K Carry:</b> India 2026 duty-free (&gt;1yr abroad) = 40g F / 20g others <b>jewellery</b> (916)</span>
             <span class="gold-tip"><b>0% Tax:</b> No VAT / bullion duty in Qatar</span>
             <span class="gold-tip"><b>Peg:</b> 1 USD = ${num(r.fxQar, 2)} QAR (1 QAR = ₹${num(r.qarInr, 2)})</span>
-            <span class="gold-tip"><b>Proof:</b> Keep assay card &amp; invoice for resale/customs</span>
-            <span class="gold-tip"><b>India 2026:</b> &gt;1yr abroad: 40g F / 20g others <b>jewellery</b>; 0g bars/coins</span>
-            <span class="gold-tip"><b>Rule:</b> 70% SIP / 30% dips · 5–15% cap</span>
+            <span class="gold-tip"><b>Proof:</b> Keep hallmark invoice &amp; purity card for resale/customs</span>
+            <span class="gold-tip"><b>Making:</b> Adjust <i>Spread / Making (%)</i> to match your jeweller quote</span>
             <span class="gold-tip"><b>Ref:</b> GOLDBEES.NS ${esc(sigText(etf.s))} (B:${etf.bs ?? "—"}/S:${etf.ss ?? "—"})</span>
           </div>
           <div class="table-wrap" style="border:none;">
             <table class="ind-grid-table">
               <thead><tr><th class="left">Vehicle</th><th>Purity</th><th>Fees / Spread</th><th>Venue / Liquidity</th><th>Storage</th><th class="left">Best For</th></tr></thead>
               <tbody>
-                <tr><td class="left"><b>24K LBMA / PAMP Bars</b></td><td>99.99%</td><td class="pos">~1–2.5% · 0% VAT</td><td class="pos">Souq Waqif / Gold Souq</td><td class="warn">Safe / locker</td><td class="left">Lowest-premium physical bullion</td></tr>
+                <tr><td class="left"><b>22K (916) Jewellery</b></td><td>91.6%</td><td class="warn">Making · 0% VAT</td><td class="pos">Doha Gold Souq</td><td class="dim">Wearable</td><td class="left">India carry-eligible (CBIC 2026)*</td></tr>
+                <tr><td class="left"><b>24K LBMA / PAMP Bars</b></td><td>99.99%</td><td class="pos">~1–2.5% · 0% VAT</td><td class="pos">Souq Waqif / Gold Souq</td><td class="warn">Safe / locker</td><td class="left">Qatar-held bullion (0g duty-free IN)</td></tr>
                 <tr><td class="left"><b>US / UCITS ETF (GLDM/IGLN)</b></td><td>Backed</td><td class="pos">~0.10–0.12% ER</td><td class="pos">Int'l broker (USD)</td><td class="pos">Brokerage</td><td class="left">Core liquid hold, zero carry limits</td></tr>
                 <tr><td class="left"><b>Qatari Bank / Local Coins</b></td><td>999.9</td><td class="dim">~1.5–3% spread</td><td class="pos">Bank / Doha dealers</td><td class="dim">Acct / safe</td><td class="left">Small lots (8g Sov., 1 Tola)</td></tr>
-                <tr><td class="left"><b>22K / 21K Jewellery</b></td><td>91.6 / 87.5%</td><td class="warn">8–20% making · 0% VAT</td><td class="dim">Doha jewellers</td><td class="dim">Wearable</td><td class="left">Wear + CBIC 2026 India carry*</td></tr>
                 <tr><td class="left"><b>GOLDBEES.NS (NRI Demat)</b></td><td>99.5%</td><td class="dim">~0.8% ER</td><td class="pos">NSE (INR)</td><td class="pos">Demat</td><td class="left">INR exposure, no customs/travel</td></tr>
               </tbody>
             </table>
@@ -1983,6 +1995,7 @@
 
   // ---------------- PAGE 7: UPDATES JOURNAL (HARDCODED TIMELINE ONLY) ----------------
   const REPO_CHANGELOG = [
+    { date: "2026-12-30", cat: "feat", title: "Default Gold Page to 22K (916) for Qatar-to-India Carry", body: "Switched the Gold page default purity from 24K to 22K (916, factor 22/24) across QAR/USD/INR pricing, planner, snapshot, dip ladder, scenarios, Gulf lot chips, and India landed comparison, while keeping 24K/21K/18K selectable. Clearly labeled GC=F as 24K reference, highlighted the active purity in Doha Purity grid, renamed Dealer Spread to Spread / Making (%), bumped storage to signal_metals_v3 (migrating v2 values), and kept the USD/QAR peg badge fixed to PEG.", files: "web/app.js, web/styles.css, tests/test_metals_and_render.py, README.md" },
     { date: "2026-12-29", cat: "feat", title: "Qatar-Focused Gold Page (QAR, USD & INR)", body: "Added QAR=X (USD/QAR 3.64 peg) to scanner/metals.py and rebuilt the Gold terminal for buying gold in Qatar: 0% VAT basis, configurable Doha dealer spread, 24K/22K/21K/18K purity rates, QAR/USD/INR across KPIs, planner, snapshot, scenarios, and Gulf lot sizes (8g Sovereign, 1 Tola), live comparison vs India landed cost, and CBIC 2026 India baggage rules reference.", files: "scanner/metals.py, web/app.js, web/styles.css, tests/test_metals_and_render.py" },
     { date: "2026-12-29", cat: "feat", title: "Removed Silver Page & Minimalised Gold Page", body: "Removed the Silver tab, page section, styles, and SILVERBEES.NS/silver RSS fetches. Rebuilt the Gold page into a compact terminal layout (single-line header, collapsible basis/tax settings, tight KPIs & action snapshot, compact news list, collapsible vehicles table) while keeping every functional value, chart, factor score, scenario, and macro driver.", files: "web/index.template.html, web/styles.css, web/app.js, scanner/metals.py" },
     { date: "2026-12-27", cat: "feat", title: "Gold & Silver Macro Accumulation Pages + Timeline-Only Updates Journal", body: "Added dedicated Gold and Silver pages with live Yahoo Finance metals/macro fetcher (GC=F, SI=F, INR=X, DXY, US 10Y yield, Crude, S&P 500, VIX, NIFTY 50, Copper, GOLDBEES.NS, SILVERBEES.NS), Gold-to-Silver Ratio history chart, 7-factor accumulation verdict score, interactive target-goal planner (default 1,000 g target / 0 g held), scenario valuation & dip ladder, filterable macro news, and vehicle comparison guide. Converted Updates Journal into a read-only hardcoded timeline with zero manual inputs.", files: "main.py, index.html" },

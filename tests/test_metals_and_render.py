@@ -39,4 +39,7 @@ def test_build_html_inlines_assets_and_escapes_script_close():
     assert "Avg Buy (QAR/g)" in html
     assert "Buying Gold in Qatar" in html
     assert "QAR=X" in html
-
+    assert 'purity: "22k"' in html
+    assert 'LS_METALS = "signal_metals_v3"' in html
+    assert "22K (916 — India Carry)" in html
+    assert "Spread / Making (%)" in html

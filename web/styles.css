@@ -567,6 +567,10 @@
     display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 6px;
     font-size: 10.6px; margin: 3px 0 2px; color: var(--text);
   }
+  .purity-row span { padding: 1px 4px; border-radius: 4px; border: 1px solid transparent; }
+  .purity-row span.active-purity {
+    background: var(--gold-bg); border-color: var(--gold-bd); color: var(--gold-bright); font-weight: 700;
+  }
   .purity-row b { color: var(--gold-bright); font-weight: 700; }
   .lot-grid {
     display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; margin-top: 8px;

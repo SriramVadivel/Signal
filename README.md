@@ -1,6 +1,6 @@
 # Signal — NSE Multi-Timeframe Screener, Backtester & Dashboard
 
-Automated NSE equity screener, 6-month backtester, Qatar-focused Gold tracker (QAR/USD/INR), and zero-backend **7-page static dashboard** (`index.html`) powered by GitHub Actions.
+Automated NSE equity screener, 6-month backtester, Qatar-focused 22K Gold tracker (QAR/USD/INR), and zero-backend **7-page static dashboard** (`index.html`) powered by GitHub Actions.
 
 **Pages:** Screener · Backtest · Universe · Gold · Trades · Guide · Changelog
 
@@ -22,7 +22,7 @@ scanner/
 web/
   index.template.html   # Dashboard HTML shell
   styles.css            # Dark-mode styling
-  app.js                # Frontend state, filters, charts, trade journal, Qatar gold planner (QAR/USD/INR)
+  app.js                # Frontend state, filters, charts, trade journal, Qatar 22K gold planner (QAR/USD/INR)
 tests/                  # pytest unit tests
 ```
 
